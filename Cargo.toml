@@ -1,8 +1,8 @@
 [package]
-name = "mkv-zh"
-version = "1.0.0"
+name = "srt"
+version = "1.2.0"
 edition = "2021"
-description = "将同名 .zh-CN.srt 字幕无损封装到 .New.mkv"
+description = "将同名多语言 SRT 字幕无损封装到 .New.mkv"
 publish = false
 
 [dependencies]
