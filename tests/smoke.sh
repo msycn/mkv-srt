@@ -91,9 +91,18 @@ test -s "$d/02_valid.New.mkv"
 ! compgen -G "$d/.srt-*.part" > /dev/null
 echo '通过  无重复封装，损坏的字幕不影响后续集数'
 mkdir languages
-for name in multi single; do cp "$d/$other.MKV" "languages/$name.mkv"; done
+for name in multi single tw hk other; do cp "$d/$other.MKV" "languages/$name.mkv"; done
 for code in en zh-HK zh-TW zh-CN ja fr; do cp zh.srt "languages/multi.$code.srt"; done
-cp zh.srt languages/single.en.srt
+for name in single tw hk other; do cp zh.srt "languages/$name.en.srt"; done
+cp zh.srt languages/tw.zh-TW.srt
+cp zh.srt languages/tw.zh-HK.srt
+cp zh.srt languages/hk.zh-HK.srt
+cp zh.srt languages/other.fr.srt
 "$bin" languages
 mkvmerge -J languages/multi.New.mkv | jq -e '[.tracks[] | select(.type=="subtitles")| [.properties.language_ietf,.properties.track_name,.properties.default_track]] as $s | ($s[:6]==[["zh-CN","官方简体",true],["zh-TW","官方繁体",false],["zh-HK","官方粤语",false],["en","English",false],["fr","French",false],["ja","Japanese",false]]) and ($s[6][1]=="English") and ([$s[]|select(.[2])]|length==1)'
-mkvmerge -J languages/single.New.mkv | jq -e '.tracks[2].properties.default_track==false and .tracks[3].properties.default_track'
+for pair in single:en tw:zh-TW hk:zh-HK other:en; do
+    mkvmerge -J "languages/${pair%:*}.New.mkv" | jq -e --arg lang "${pair#*:}" '
+      [.tracks[] | select(.type=="subtitles")] as $subs |
+      $subs[0].properties.language_ietf==$lang and $subs[0].properties.default_track and
+      ([$subs[] | select(.properties.default_track)] | length)==1'
+done
