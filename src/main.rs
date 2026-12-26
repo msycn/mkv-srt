@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{
@@ -17,10 +17,9 @@ use std::{
 
 const HELP: &str = "\
 用法  srt [--dry-run] [目录]
-不传目录时会提示输入。只处理目录当前层，按文件名排序。
-例如  srt /srv/media/TV/Example/S01
-匹配  剧名.mkv + 剧名.zh-CN.srt → 剧名.New.mkv
-匹配多种语言后缀。优先 zh-CN，新增字幕的第一条为唯一默认字幕。保留原文件。
+递归扫描目录，跳过无同名字幕的影片和符号链接。优先 zh-CN。
+影片目录含 (年份) 时输出到去掉年份括号的同级目录，保留原件。
+无括号时逐项确认替换 MKV 和删除字幕 (y/N)，仅终端输入 y 或 yes 同意。
   --dry-run     只预览文件名匹配，不读取媒体内容，不写入
   -h, --help    显示帮助
   -V, --version 显示版本";
@@ -64,7 +63,7 @@ fn options() -> Result<Option<(PathBuf, bool)>> {
     let path = match path {
         Some(p) => p,
         None => {
-            print!("请输入剧集目录路径：");
+            print!("请输入电影目录路径：");
             io::stdout().flush()?;
             let mut line = String::new();
             io::stdin().read_line(&mut line)?;
@@ -163,6 +162,7 @@ struct Job {
     video: PathBuf,
     subs: Vec<Sub>,
     output: PathBuf,
+    replace: bool,
 }
 
 impl Job {
@@ -178,12 +178,62 @@ impl Job {
         {
             return None;
         }
+        let parent = video.parent()?;
+        let normalized = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(normalize);
+        let replace = normalized.is_none();
+        let output = match normalized {
+            Some(name) => parent.with_file_name(name).join(video.file_name()?),
+            None => video.with_extension("New.mkv"),
+        };
         Some(Self {
             subs: Vec::new(),
-            output: video.with_extension("New.mkv"),
+            output,
+            replace,
             video,
         })
     }
+}
+
+// 只去掉年份两侧的括号，保留片名中的其他括号。
+fn normalize(name: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(i) = rest.find('(') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        if let Some(year) = rest.get(..4).filter(|y| {
+            y.bytes().all(|b| b.is_ascii_digit()) && rest.as_bytes().get(4) == Some(&b')')
+        }) {
+            out.push_str(year);
+            rest = &rest[5..];
+        } else {
+            out.push('(');
+        }
+    }
+    out.push_str(rest);
+    (out != name).then_some(out)
+}
+
+fn unchanged(path: &Path, initial: &fs::Metadata) -> Result<()> {
+    let now = fs::symlink_metadata(path)?;
+    ensure!(
+        now.is_file()
+            && now.dev() == initial.dev()
+            && now.ino() == initial.ino()
+            && now.len() == initial.len()
+            && now.modified()? == initial.modified()?,
+        "文件发生变化，停止操作 {}",
+        path.display()
+    );
+    Ok(())
+}
+fn sync_dir(dir: &Path) -> Result<()> {
+    fs::File::open(dir)?
+        .sync_all()
+        .context("目录同步失败，保留外挂字幕")
 }
 
 // 不跟随目标路径上的符号链接，连悬空链接也视作已占用。
@@ -425,6 +475,7 @@ fn verify(before: &Media, after: &Media, subs: &[Sub]) -> Result<()> {
 
 fn check_srt(path: &Path) -> Result<()> {
     let info = identify(path)?;
+    ensure!(info.warnings.is_empty(), "字幕读取警告，保留原件");
     ensure!(
         info.tracks.len() == 1
             && info.tracks[0].kind == "subtitles"
@@ -453,6 +504,21 @@ enum Outcome {
     Warning,
 }
 
+fn confirm(action: &str, path: &Path) -> Result<bool> {
+    ensure!(!stopped(), "已中止");
+    let input = io::stdin();
+    let mut out = io::stderr().lock();
+    write!(out, "  {} {:?}？(y/N) ", action, path)?;
+    out.flush()?;
+    if !input.is_terminal() || !io::stderr().is_terminal() {
+        writeln!(out, "非交互环境，默认保留")?;
+        return Ok(false);
+    }
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(!stopped() && matches!(line.as_str(), "y\n" | "yes\n"))
+}
+
 fn process(job: &Job, preview: bool) -> Result<Outcome> {
     if occupied(&job.output)? {
         println!("  [跳过] 目标已存在  {}", job.output.display());
@@ -462,14 +528,35 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         println!("  [跳过] 无匹配的语言字幕");
         return Ok(Outcome::Skipped);
     }
-    let video = job.video.metadata().context("无法读取源视频属性")?;
+    let parent = job.video.parent().context("无父目录")?;
+    if job.replace
+        && parent
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains(['(', ')']))
+    {
+        println!("  [跳过] 非年份括号目录，保留原件");
+        return Ok(Outcome::Skipped);
+    }
+    ensure!(
+        !job.subs.windows(2).any(|pair| pair[0].lang == pair[1].lang),
+        "同一语言有多个匹配字幕"
+    );
+    let dest = job.output.parent().context("无输出目录")?;
+    if occupied(dest)? {
+        ensure!(
+            dest.symlink_metadata()?.is_dir(),
+            "输出目录不安全 {}",
+            dest.display()
+        );
+    }
+    let video = job.video.symlink_metadata().context("无法读取源视频属性")?;
     ensure!(
         video.is_file() && video.len() > 0,
         "源视频为空或不是普通文件"
     );
     let mut files = Vec::new();
     for (pos, sub) in job.subs.iter().enumerate() {
-        let meta = sub.path.metadata()?;
+        let meta = sub.path.symlink_metadata()?;
         ensure!(
             meta.is_file() && meta.len() > 0,
             "无效字幕 {}",
@@ -484,7 +571,16 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         );
         files.push((&sub.path, meta));
     }
-    println!("  输出  {}", job.output.display());
+    if job.replace {
+        println!(
+            "  [替换] {} → {}，然后逐项确认是否删除上列 {} 份 SRT",
+            job.output.display(),
+            job.video.display(),
+            job.subs.len()
+        );
+    } else {
+        println!("  [另存] {}，保留源文件及字幕", job.output.display());
+    }
     if preview {
         return Ok(Outcome::Preview);
     }
@@ -496,7 +592,12 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         source.container.kind == "Matroska" && source.tracks.iter().any(|t| t.kind == "video"),
         "源文件不是含视频轨的 MKV"
     );
-    let dir = job.video.parent().context("无法确定输出目录")?;
+    ensure!(source.warnings.is_empty(), "源视频有警告，保留原件");
+    if !occupied(dest)? {
+        fs::create_dir(dest)?;
+    }
+    ensure!(dest.symlink_metadata()?.is_dir(), "目标不是普通目录");
+    let dir = dest;
     // 在同一文件系统写入隐藏临时文件，失败时由 TempPath 自动清理。
     // 仅沿用源片授予组和其他用户的读写权限，同时遵循当前进程的 umask。
     let mode = 0o600 | (video.permissions().mode() & 0o066);
@@ -505,66 +606,126 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         .suffix(".part")
         .permissions(fs::Permissions::from_mode(mode))
         .tempfile_in(dir)
-        .context("无法在剧集目录创建临时文件")?
+        .context("无法在电影目录创建临时文件")?
         .into_temp_path();
     let warned = run_mux(mux_command(job, &source, &temp))?;
     let result = identify(&temp)?;
     verify(&source, &result, &job.subs)?;
-    files.push((&job.video, video));
-    for (file, initial) in files {
-        let current = file.metadata()?;
-        ensure!(
-            current.len() == initial.len() && current.modified().ok() == initial.modified().ok(),
-            "封装过程中源文件发生变化，请等写入结束后重试  {}",
-            file.display()
-        );
+    ensure!(
+        !warned && result.warnings.is_empty(),
+        "封装出现警告，保留原件"
+    );
+    fs::File::open(&temp)?.sync_all()?;
+    unchanged(&job.video, &video)?;
+    for (path, initial) in &files {
+        unchanged(path, initial)?;
     }
     ensure!(!stopped(), "已中止");
-    // 即使其他进程在封装期间创建了同名目标，也不会被覆盖。
+    let staged = fs::metadata(&temp)?;
     temp.persist_noclobber(&job.output)
-        .context("无法安全保存成品，请检查目标是否已存在、目录权限和文件系统支持")?;
-    if warned || !result.warnings.is_empty() || !source.warnings.is_empty() {
-        println!("  [完成，有警告] 轨道已核对，请检查上面的提示及播放效果");
-        Ok(Outcome::Warning)
-    } else {
-        println!("  [完成] 已校验 {} 条新增字幕", job.subs.len());
-        Ok(Outcome::Done)
+        .context("无法安全保存成品，未覆盖已有文件")?;
+    if job.replace {
+        sync_dir(dir)?;
+        if !confirm("用已校验的 New 文件覆盖原片，原片将被删除", &job.video)? {
+            println!("  [保留] 原片和全部字幕未动，成品 {:?}", job.output);
+            return Ok(Outcome::Done);
+        }
+        unchanged(&job.output, &staged)?;
+        unchanged(&job.video, &video)?;
+        for (path, initial) in &files {
+            unchanged(path, initial)?;
+        }
+        ensure!(!stopped(), "已中止，保留 New 文件");
+        fs::rename(&job.output, &job.video).context("替换失败，保留 New 文件与原件")?;
+        sync_dir(dir)?;
+        unchanged(&job.video, &staged)?;
+        for (path, initial) in files {
+            if stopped() {
+                return Ok(Outcome::Warning);
+            }
+            if !confirm("删除已内封的字幕", path)? {
+                println!("  [保留] {:?}", path);
+                continue;
+            }
+            unchanged(&job.video, &staged)?;
+            if let Err(e) = unchanged(path, &initial).and_then(|_| {
+                ensure!(!stopped(), "已中止");
+                Ok(fs::remove_file(path)?)
+            }) {
+                eprintln!("影片已替换，字幕未完全清理 {} {e}", path.display());
+                return Ok(Outcome::Warning);
+            }
+        }
+        sync_dir(dir)?;
     }
+    println!("  [完成] 已封装 {} 条字幕", job.subs.len());
+    Ok(Outcome::Done)
+}
+
+// 先完成目录快照，再处理任务，避免扫描新成品。
+fn scan(root: &Path, names: &Languages) -> Result<Vec<Job>> {
+    let mut jobs = Vec::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        let mut videos = std::collections::HashMap::new();
+        let mut subs = Vec::new();
+        for item in fs::read_dir(&dir).with_context(|| format!("无法读取 {}", dir.display()))? {
+            let entry = item?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            if let Some(job) = Job::new(path.clone()) {
+                ensure!(
+                    videos.insert(path.with_extension(""), job).is_none(),
+                    "存在同名 MKV {}",
+                    path.display()
+                );
+            } else if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+            {
+                subs.push(path);
+            }
+        }
+        for path in subs {
+            if let Some(job) = videos.get_mut(&path.with_extension("")) {
+                job.subs.push(Sub {
+                    path,
+                    lang: "und".into(),
+                    title: "Undetermined".into(),
+                });
+            } else if let Some((base, sub)) = subtitle(&path, names) {
+                if let Some(job) = videos.get_mut(&base) {
+                    job.subs.push(sub);
+                }
+            }
+        }
+        for mut job in videos.into_values() {
+            job.subs
+                .sort_by_key(|s| (s.priority(), s.lang.clone(), s.path.clone()));
+            jobs.push(job);
+        }
+    }
+    Ok(jobs)
 }
 
 fn run() -> Result<ExitCode> {
     let Some((dir, preview)) = options()? else {
         return Ok(ExitCode::SUCCESS);
     };
-    let mut jobs = Vec::new();
-    let names = languages()?;
-    let mut matched = std::collections::HashMap::<PathBuf, Vec<Sub>>::new();
-    for item in fs::read_dir(&dir).context("无法读取剧集目录")? {
-        let entry = item?;
-        if let Some((base, sub)) = subtitle(&entry.path(), &names) {
-            matched.entry(base).or_default().push(sub);
-        }
-        if let Some(job) = Job::new(entry.path()) {
-            let kind = entry.file_type()?;
-            if kind.is_file() || kind.is_symlink() {
-                jobs.push(job);
-            }
-        }
-    }
-    for job in &mut jobs {
-        if let Some(subs) = matched.get_mut(&job.video.with_extension("")) {
-            job.subs = std::mem::take(subs);
-            job.subs
-                .sort_by_key(|s| (s.priority(), s.lang.clone(), s.path.clone()));
-            ensure!(
-                !job.subs.windows(2).any(|pair| pair[0].lang == pair[1].lang),
-                "同一语言有多个同名字幕 {}",
-                job.video.display()
-            );
-        }
-    }
+    let mut jobs = scan(&dir, &languages()?)?;
     jobs.sort_by(|a, b| a.video.cmp(&b.video));
-    println!("目录  {}  共 {} 个源文件", dir.display(), jobs.len());
+    println!(
+        "目录  {}  共 {} 个源文件（递归）",
+        dir.display(),
+        jobs.len()
+    );
     if preview {
         println!("[预览] 仅检查文件匹配，不写入文件");
     } else if !jobs.is_empty() {
