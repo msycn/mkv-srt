@@ -2,7 +2,7 @@
 # 只在新建的临时目录生成样片。正式使用程序不需要 FFmpeg 或 jq。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bin="$(realpath "${1:-./mkv-zh}")"
+bin="$(realpath "${1:-./srt}")"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
@@ -28,7 +28,7 @@ mkvmerge -q -o "$d/$other.MKV" --chapters chapters.txt \
 printf '\xef\xbb\xbf' > "$d/$other.zh-CN.srt"
 cat zh.srt >> "$d/$other.zh-CN.srt"
 cp "$d/$title.mkv" "$d/missing.mkv"
-cp zh.srt "$d/missing.zh.srt"
+cp zh.srt "$d/missing.extra.invalidcode.srt"
 cp "$d/$title.mkv" "$d/子目录/nested.mkv"
 cp zh.srt "$d/子目录/nested.zh-CN.srt"
 cp "$d/$title.mkv" "$d/existing.mkv"
@@ -50,18 +50,18 @@ echo '通过  文件名、空格与中文、预览、交互输入、跳过、原
 for output in "$d/$title.New.mkv" "$d/$other.New.mkv"; do
     mkvmerge -J "$output" | jq -e '
       [.tracks[] | select(.type=="subtitles" and .properties.default_track)] as $default |
-      ($default | length)==1 and $default[0]==.tracks[-1] and
-      ($default[0].properties | .language_ietf=="zh-CN" and .track_name=="官方中文"
+      ($default | length)==1 and $default[0]==.tracks[2] and .tracks[1].type=="audio" and .tracks[0].type=="video" and
+      ($default[0].properties | .language_ietf=="zh-CN" and .track_name=="官方简体"
        and .enabled_track and (.forced_track | not) and .codec_id=="S_TEXT/UTF8")
     ' > /dev/null
 done
 mkvmerge -J "$d/$other.New.mkv" | jq -e '
   (.tracks|length)==5 and (.attachments|length)==1 and (.chapters|length)==1 and
   .tracks[0].properties.default_track and .tracks[1].properties.default_track and
-  .tracks[2].properties.forced_track and .tracks[2].properties.track_name=="English" and
-  .tracks[3].properties.track_name=="繁體中文"
+  .tracks[3].properties.forced_track and .tracks[3].properties.track_name=="English" and
+  .tracks[4].properties.track_name=="繁體中文"
 ' >/dev/null
-ffmpeg -nostdin -v error -i "$d/$other.New.mkv" -map 0:s:2 -c copy -f srt - |
+ffmpeg -nostdin -v error -i "$d/$other.New.mkv" -map 0:s:0 -c copy -f srt - |
   grep -q '中文字幕测试'
 echo '通过  新字幕内容、语言和名称，唯一默认标志，保留原字幕、章节、附件和原有强制标志'
 for file in "$d/$title.mkv" "$d/$title.New.mkv"; do
@@ -88,5 +88,12 @@ rc=0
 test "$rc" -eq 1
 test ! -e "$d/01_bad.New.mkv"
 test -s "$d/02_valid.New.mkv"
-! compgen -G "$d/.mkv-zh-*.part" > /dev/null
+! compgen -G "$d/.srt-*.part" > /dev/null
 echo '通过  无重复封装，损坏的字幕不影响后续集数'
+mkdir languages
+for name in multi single; do cp "$d/$other.MKV" "languages/$name.mkv"; done
+for code in en zh-HK zh-TW zh-CN ja fr; do cp zh.srt "languages/multi.$code.srt"; done
+cp zh.srt languages/single.en.srt
+"$bin" languages
+mkvmerge -J languages/multi.New.mkv | jq -e '[.tracks[] | select(.type=="subtitles")| [.properties.language_ietf,.properties.track_name,.properties.default_track]] as $s | ($s[:6]==[["zh-CN","官方简体",true],["zh-TW","官方繁体",false],["zh-HK","官方粤语",false],["en","English",false],["fr","French",false],["ja","Japanese",false]]) and ($s[6][1]=="English") and ([$s[]|select(.[2])]|length==1)'
+mkvmerge -J languages/single.New.mkv | jq -e '.tracks[2].properties.default_track==false and .tracks[3].properties.default_track'
