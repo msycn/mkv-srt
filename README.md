@@ -1,5 +1,7 @@
 # mkv-srt
 
+[v1.1.0 更新日志与完整教程](CHANGELOG.md) · [正式版下载](https://github.com/msycn/mkv-srt/releases/tag/v1.1.0)
+
 用 Rust 编写的 Linux 批量封装工具。命令为 `srt`，调用 MKVToolNix 将同名多语言 SRT 添加到 MKV，保留原视频、音轨、字幕、章节和附件，无需重新编码。
 
 ## Ubuntu 安装 · Linux AMD64
@@ -8,7 +10,7 @@
 sudo apt update && sudo apt install -y mkvtoolnix wget
 workdir="$(mktemp -d)" &&
 cd "$workdir" &&
-base="https://raw.githubusercontent.com/msycn/mkv-srt/main/dist" &&
+base="https://github.com/msycn/mkv-srt/releases/download/v1.1.0" &&
 wget "$base/mkv-srt-linux-amd64.tar.gz" "$base/mkv-srt-linux-amd64.tar.gz.sha256" &&
 sha256sum -c mkv-srt-linux-amd64.tar.gz.sha256 &&
 tar -xzf mkv-srt-linux-amd64.tar.gz &&
