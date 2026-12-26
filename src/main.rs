@@ -20,7 +20,7 @@ const HELP: &str = "\
 不传目录时会提示输入。只处理目录当前层，按文件名排序。
 例如  srt /srv/media/TV/Example/S01
 匹配  剧名.mkv + 剧名.zh-CN.srt → 剧名.New.mkv
-匹配多种语言后缀。zh-CN 官方简体排在字幕首位并设为默认。保留原文件。
+匹配多种语言后缀。优先 zh-CN，新增字幕的第一条为唯一默认字幕。保留原文件。
   --dry-run     只预览文件名匹配，不读取媒体内容，不写入
   -h, --help    显示帮助
   -V, --version 显示版本";
@@ -97,9 +97,6 @@ impl Sub {
             "zh-HK" => 2,
             _ => 3,
         }
-    }
-    fn default_cn(&self) -> bool {
-        self.lang == "zh-CN"
     }
 }
 type Languages = std::collections::HashMap<String, String>;
@@ -325,16 +322,12 @@ fn mux_command(job: &Job, source: &Media, temp: &Path) -> Command {
         .arg(order)
         .arg("-o")
         .arg(temp);
-    for track in source
-        .tracks
-        .iter()
-        .filter(|t| t.kind == "subtitles" && job.subs[0].default_cn())
-    {
+    for track in source.tracks.iter().filter(|t| t.kind == "subtitles") {
         cmd.arg("--default-track-flag")
             .arg(format!("{}:0", track.id));
     }
     cmd.arg(&job.video);
-    for sub in &job.subs {
+    for (pos, sub) in job.subs.iter().enumerate() {
         cmd.args(["--sub-charset", "0:UTF-8"])
             .arg("--language")
             .arg(format!("0:{}", sub.lang))
@@ -342,7 +335,7 @@ fn mux_command(job: &Job, source: &Media, temp: &Path) -> Command {
             .arg(format!("0:{}", sub.title))
             .args([
                 "--default-track-flag",
-                if sub.default_cn() { "0:1" } else { "0:0" },
+                if pos == 0 { "0:1" } else { "0:0" },
                 "--forced-display-flag",
                 "0:0",
             ])
@@ -402,22 +395,21 @@ fn verify(before: &Media, after: &Media, subs: &[Sub]) -> Result<()> {
             old.id
         );
         ensure!(
-            b.default_track
-                == ((old.kind != "subtitles" || !subs[0].default_cn()) && a.default_track)
+            b.default_track == (old.kind != "subtitles" && a.default_track)
                 && b.forced_track == a.forced_track
                 && b.enabled_track == a.enabled_track,
             "原轨道 {} 的默认、强制或启用标记异常",
             old.id
         );
     }
-    for (new, sub) in added.iter().zip(subs) {
+    for (pos, (new, sub)) in added.iter().zip(subs).enumerate() {
         let p = &new.properties;
         ensure!(
             new.kind == "subtitles"
                 && p.codec_id == "S_TEXT/UTF8"
                 && p.language_ietf == sub.lang
                 && p.track_name == sub.title
-                && p.default_track == sub.default_cn()
+                && p.default_track == (pos == 0)
                 && !p.forced_track
                 && p.enabled_track,
             "字幕轨道校验失败 {}",
@@ -476,7 +468,7 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         "源视频为空或不是普通文件"
     );
     let mut files = Vec::new();
-    for sub in &job.subs {
+    for (pos, sub) in job.subs.iter().enumerate() {
         let meta = sub.path.metadata()?;
         ensure!(
             meta.is_file() && meta.len() > 0,
@@ -488,7 +480,7 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
             sub.path.display(),
             sub.lang,
             sub.title,
-            if sub.default_cn() { "[默认]" } else { "" }
+            if pos == 0 { "[默认]" } else { "" }
         );
         files.push((&sub.path, meta));
     }
