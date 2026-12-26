@@ -15,14 +15,12 @@ use std::{
     time::Duration,
 };
 
-const LANG: &str = "zh-CN";
-const TITLE: &str = "官方中文";
 const HELP: &str = "\
-用法  mkv-zh [--dry-run] [目录]
+用法  srt [--dry-run] [目录]
 不传目录时会提示输入。只处理目录当前层，按文件名排序。
-例如  mkv-zh /srv/media/TV/Example/S01
+例如  srt /srv/media/TV/Example/S01
 匹配  剧名.mkv + 剧名.zh-CN.srt → 剧名.New.mkv
-新字幕为唯一默认字幕，语言 zh-CN，名称 官方中文。保留原文件。
+匹配多种语言后缀。zh-CN 官方简体排在字幕首位并设为默认。保留原文件。
   --dry-run     只预览文件名匹配，不读取媒体内容，不写入
   -h, --help    显示帮助
   -V, --version 显示版本";
@@ -42,7 +40,7 @@ fn options() -> Result<Option<(PathBuf, bool)>> {
                     return Ok(None);
                 }
                 Some("-V" | "--version") => {
-                    println!("mkv-zh {}", env!("CARGO_PKG_VERSION"));
+                    println!("srt {}", env!("CARGO_PKG_VERSION"));
                     return Ok(None);
                 }
                 Some("--dry-run") => {
@@ -86,9 +84,87 @@ fn options() -> Result<Option<(PathBuf, bool)>> {
 }
 
 #[derive(Debug)]
+struct Sub {
+    path: PathBuf,
+    lang: String,
+    title: String,
+}
+impl Sub {
+    fn priority(&self) -> u8 {
+        match self.lang.as_str() {
+            "zh-CN" => 0,
+            "zh-TW" => 1,
+            "zh-HK" => 2,
+            _ => 3,
+        }
+    }
+    fn default_cn(&self) -> bool {
+        self.lang == "zh-CN"
+    }
+}
+type Languages = std::collections::HashMap<String, String>;
+fn languages() -> Result<Languages> {
+    let output = mkvmerge()
+        .arg("--list-languages")
+        .output()
+        .context("请安装 mkvtoolnix")?;
+    let mut map = Languages::new();
+    for line in std::str::from_utf8(&output.stdout)?.lines().skip(2) {
+        let mut cols = line.split('|').map(str::trim);
+        let Some(name) = cols.next() else { continue };
+        for code in cols.filter(|s| !s.is_empty()) {
+            map.entry(code.to_owned())
+                .or_insert_with(|| name.to_owned());
+        }
+    }
+    ensure!(map.contains_key("en"), "无法读取 mkvmerge 语言表");
+    Ok(map)
+}
+fn subtitle(path: &Path, names: &Languages) -> Option<(PathBuf, Sub)> {
+    if !path.extension()?.eq_ignore_ascii_case("srt") {
+        return None;
+    }
+    let base = path.with_extension("");
+    let raw = base.extension()?.to_str()?;
+    let mut parts = raw.split('-');
+    let mut lang = parts.next()?.to_lowercase();
+    let english = names.get(&lang)?;
+    for part in parts {
+        if !part.is_ascii()
+            || !part.chars().all(|c| c.is_ascii_alphanumeric())
+            || !(2..=8).contains(&part.len())
+        {
+            return None;
+        }
+        lang.push('-');
+        let mut tag = part.to_lowercase();
+        if part.len() == 2 {
+            tag.make_ascii_uppercase()
+        } else if part.len() == 4 {
+            tag[..1].make_ascii_uppercase()
+        }
+        lang.push_str(&tag);
+    }
+    let title = match lang.as_str() {
+        "zh-CN" => "官方简体",
+        "zh-TW" => "官方繁体",
+        "zh-HK" => "官方粤语",
+        _ => english.as_str(),
+    }
+    .to_owned();
+    Some((
+        base.with_extension(""),
+        Sub {
+            path: path.to_owned(),
+            lang,
+            title,
+        },
+    ))
+}
+#[derive(Debug)]
 struct Job {
     video: PathBuf,
-    srt: PathBuf,
+    subs: Vec<Sub>,
     output: PathBuf,
 }
 
@@ -106,7 +182,7 @@ impl Job {
             return None;
         }
         Some(Self {
-            srt: video.with_extension("zh-CN.srt"),
+            subs: Vec::new(),
             output: video.with_extension("New.mkv"),
             video,
         })
@@ -235,34 +311,43 @@ fn mux_command(job: &Job, source: &Media, temp: &Path) -> Command {
             cmd.args(["--engage", "keep_dolby_vision_layers_separate"]);
         }
     }
-    let order = source
+    // 在原首条字幕之前插入，若无字幕则追加。
+    let mut tracks: Vec<_> = source
         .tracks
         .iter()
         .map(|t| format!("0:{}", t.id))
-        .chain(std::iter::once("1:0".to_owned()))
-        .collect::<Vec<_>>()
-        .join(",");
+        .collect();
+    let index = subtitle_index(source);
+    tracks.splice(index..index, (1..=job.subs.len()).map(|i| format!("{i}:0")));
+    let order = tracks.join(",");
+    cmd.args(["--normalize-language-ietf", "off"]);
     cmd.args(["--flush-on-close", "--track-order"])
         .arg(order)
         .arg("-o")
         .arg(temp);
-    for track in source.tracks.iter().filter(|t| t.kind == "subtitles") {
+    for track in source
+        .tracks
+        .iter()
+        .filter(|t| t.kind == "subtitles" && job.subs[0].default_cn())
+    {
         cmd.arg("--default-track-flag")
             .arg(format!("{}:0", track.id));
     }
-    cmd.arg(&job.video)
-        .args(["--sub-charset", "0:UTF-8"])
-        .arg("--language")
-        .arg(format!("0:{LANG}"))
-        .arg("--track-name")
-        .arg(format!("0:{TITLE}"))
-        .args([
-            "--default-track-flag",
-            "0:1",
-            "--forced-display-flag",
-            "0:0",
-        ])
-        .arg(&job.srt);
+    cmd.arg(&job.video);
+    for sub in &job.subs {
+        cmd.args(["--sub-charset", "0:UTF-8"])
+            .arg("--language")
+            .arg(format!("0:{}", sub.lang))
+            .arg("--track-name")
+            .arg(format!("0:{}", sub.title))
+            .args([
+                "--default-track-flag",
+                if sub.default_cn() { "0:1" } else { "0:0" },
+                "--forced-display-flag",
+                "0:0",
+            ])
+            .arg(&sub.path);
+    }
     cmd
 }
 
@@ -287,10 +372,17 @@ fn run_mux(mut command: Command) -> Result<bool> {
     }
 }
 
-fn verify(before: &Media, after: &Media) -> Result<()> {
+fn subtitle_index(media: &Media) -> usize {
+    media
+        .tracks
+        .iter()
+        .position(|t| t.kind == "subtitles")
+        .unwrap_or(media.tracks.len())
+}
+fn verify(before: &Media, after: &Media, subs: &[Sub]) -> Result<()> {
     ensure!(after.container.kind == "Matroska", "输出容器不是 Matroska");
     ensure!(
-        after.tracks.len() == before.tracks.len() + 1,
+        after.tracks.len() == before.tracks.len() + subs.len(),
         "新增轨道数量异常"
     );
     ensure!(
@@ -298,8 +390,11 @@ fn verify(before: &Media, after: &Media) -> Result<()> {
             && after.chapters.len() == before.chapters.len(),
         "附件或章节数量发生变化"
     );
-    let (new, kept) = after.tracks.split_last().context("输出文件没有轨道")?;
-    for (old, current) in before.tracks.iter().zip(kept) {
+    let index = subtitle_index(before);
+    ensure!(subtitle_index(after) == index, "新增字幕未排在字幕列表首位");
+    let (prefix, rest) = after.tracks.split_at(index);
+    let (added, suffix) = rest.split_at(subs.len());
+    for (old, current) in before.tracks.iter().zip(prefix.iter().chain(suffix)) {
         let (a, b) = (&old.properties, &current.properties);
         ensure!(
             old.kind == current.kind && a.codec_id == b.codec_id,
@@ -307,28 +402,32 @@ fn verify(before: &Media, after: &Media) -> Result<()> {
             old.id
         );
         ensure!(
-            b.default_track == (old.kind != "subtitles" && a.default_track)
+            b.default_track
+                == ((old.kind != "subtitles" || !subs[0].default_cn()) && a.default_track)
                 && b.forced_track == a.forced_track
                 && b.enabled_track == a.enabled_track,
             "原轨道 {} 的默认、强制或启用标记异常",
             old.id
         );
     }
-    let p = &new.properties;
-    ensure!(
-        new.kind == "subtitles"
-            && p.codec_id == "S_TEXT/UTF8"
-            && p.language_ietf == LANG
-            && p.track_name == TITLE
-            && p.default_track
-            && !p.forced_track
-            && p.enabled_track,
-        "官方中文的格式、语言、名称或默认标记校验失败"
-    );
-    ensure!(
-        p.tag_number_of_frames.as_deref() != Some("0"),
-        "新字幕轨道为空"
-    );
+    for (new, sub) in added.iter().zip(subs) {
+        let p = &new.properties;
+        ensure!(
+            new.kind == "subtitles"
+                && p.codec_id == "S_TEXT/UTF8"
+                && p.language_ietf == sub.lang
+                && p.track_name == sub.title
+                && p.default_track == sub.default_cn()
+                && !p.forced_track
+                && p.enabled_track,
+            "字幕轨道校验失败 {}",
+            sub.lang
+        );
+        ensure!(
+            p.tag_number_of_frames.as_deref() != Some("0"),
+            "新字幕轨道为空"
+        );
+    }
     Ok(())
 }
 
@@ -367,8 +466,8 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         println!("  [跳过] 目标已存在  {}", job.output.display());
         return Ok(Outcome::Skipped);
     }
-    if !job.srt.try_exists()? {
-        println!("  [跳过] 找不到字幕  {}", job.srt.display());
+    if job.subs.is_empty() {
+        println!("  [跳过] 无匹配的语言字幕");
         return Ok(Outcome::Skipped);
     }
     let video = job.video.metadata().context("无法读取源视频属性")?;
@@ -376,22 +475,30 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         video.is_file() && video.len() > 0,
         "源视频为空或不是普通文件"
     );
-    let meta = job.srt.metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() > 0,
-        "字幕为空或不是普通文件  {}",
-        job.srt.display()
-    );
-    println!(
-        "  字幕  {}\n  输出  {}",
-        job.srt.display(),
-        job.output.display()
-    );
+    let mut files = Vec::new();
+    for sub in &job.subs {
+        let meta = sub.path.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() > 0,
+            "无效字幕 {}",
+            sub.path.display()
+        );
+        println!(
+            "  {}  {}  {} {}",
+            sub.path.display(),
+            sub.lang,
+            sub.title,
+            if sub.default_cn() { "[默认]" } else { "" }
+        );
+        files.push((&sub.path, meta));
+    }
+    println!("  输出  {}", job.output.display());
     if preview {
         return Ok(Outcome::Preview);
     }
-
-    check_srt(&job.srt)?;
+    for sub in &job.subs {
+        check_srt(&sub.path)?;
+    }
     let source = identify(&job.video)?;
     ensure!(
         source.container.kind == "Matroska" && source.tracks.iter().any(|t| t.kind == "video"),
@@ -402,7 +509,7 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
     // 仅沿用源片授予组和其他用户的读写权限，同时遵循当前进程的 umask。
     let mode = 0o600 | (video.permissions().mode() & 0o066);
     let temp = tempfile::Builder::new()
-        .prefix(".mkv-zh-")
+        .prefix(".srt-")
         .suffix(".part")
         .permissions(fs::Permissions::from_mode(mode))
         .tempfile_in(dir)
@@ -410,8 +517,9 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         .into_temp_path();
     let warned = run_mux(mux_command(job, &source, &temp))?;
     let result = identify(&temp)?;
-    verify(&source, &result)?;
-    for (file, initial) in [(&job.video, video), (&job.srt, meta)] {
+    verify(&source, &result, &job.subs)?;
+    files.push((&job.video, video));
+    for (file, initial) in files {
         let current = file.metadata()?;
         ensure!(
             current.len() == initial.len() && current.modified().ok() == initial.modified().ok(),
@@ -427,7 +535,7 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         println!("  [完成，有警告] 轨道已核对，请检查上面的提示及播放效果");
         Ok(Outcome::Warning)
     } else {
-        println!("  [完成] 已验证唯一默认字幕为 官方中文（zh-CN）");
+        println!("  [完成] 已校验 {} 条新增字幕", job.subs.len());
         Ok(Outcome::Done)
     }
 }
@@ -437,13 +545,30 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let mut jobs = Vec::new();
+    let names = languages()?;
+    let mut matched = std::collections::HashMap::<PathBuf, Vec<Sub>>::new();
     for item in fs::read_dir(&dir).context("无法读取剧集目录")? {
         let entry = item?;
+        if let Some((base, sub)) = subtitle(&entry.path(), &names) {
+            matched.entry(base).or_default().push(sub);
+        }
         if let Some(job) = Job::new(entry.path()) {
             let kind = entry.file_type()?;
             if kind.is_file() || kind.is_symlink() {
                 jobs.push(job);
             }
+        }
+    }
+    for job in &mut jobs {
+        if let Some(subs) = matched.get_mut(&job.video.with_extension("")) {
+            job.subs = std::mem::take(subs);
+            job.subs
+                .sort_by_key(|s| (s.priority(), s.lang.clone(), s.path.clone()));
+            ensure!(
+                !job.subs.windows(2).any(|pair| pair[0].lang == pair[1].lang),
+                "同一语言有多个同名字幕 {}",
+                job.video.display()
+            );
         }
     }
     jobs.sort_by(|a, b| a.video.cmp(&b.video));
