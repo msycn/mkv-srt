@@ -80,3 +80,21 @@ cmp Movie/bad.mkv orig.mkv
 cmp Movie/bad.zh-CN.srt zh.srt
 test -s Movie/bad.en.srt
 echo 'PASS 递归、预览、年份另存、原位替换、无语言字幕、无字幕跳过、多语言顺序、音视频流校验、符号链接、同名冲突、重复执行与损坏字幕保护'
+
+mkdir aliases
+ffmpeg -nostdin -v error -i zh.srt zh.ass
+for suffix in zh-CN.srt chs.srt zho.srt zh-CN.ass zho.ass chs.ass; do
+    cp orig.mkv "aliases/$suffix.mkv"
+    cp "zh.${suffix##*.}" "aliases/$suffix.$suffix"
+    cp zh.srt "aliases/$suffix.en.srt"
+    cp "zh.${suffix##*.}" "aliases/Mixed.$suffix"
+done
+cp orig.mkv aliases/Mixed.mkv
+cp zh.ass aliases/Mixed.en.ass
+"$bin" aliases </dev/null
+for suffix in zh-CN.srt chs.srt zho.srt zh-CN.ass zho.ass chs.ass; do
+    codec=S_TEXT/UTF8
+    if [[ $suffix == *.ass ]]; then codec=S_TEXT/ASS; fi
+    mkvmerge -J "aliases/$suffix.New.mkv" | jq -e --arg codec "$codec" '.tracks[2].properties | .language_ietf=="zh-CN" and .track_name=="官方简体" and .default_track and .codec_id==$codec'
+done
+mkvmerge -J aliases/Mixed.New.mkv | jq -e '[.tracks[]|select(.type=="subtitles")|.properties] as $s | ($s|length)==7 and ($s[:6]|all(.language_ietf=="zh-CN" and .track_name=="官方简体")) and $s[0].default_track and $s[0].codec_id=="S_TEXT/UTF8" and ([$s[]|select(.default_track)]|length==1)'
