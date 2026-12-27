@@ -1,19 +1,26 @@
-# mkv-srt · v1.2.4
+# mkv-srt · v1.3.0
 
 Linux 命令行工具 `srt` 使用 MKVToolNix 将同名多语言 SRT 和简体 ASS 封装到 MKV，保留原有轨道，音视频不重新编码。
 
-[下载 v1.2.4](https://github.com/msycn/mkv-srt/releases/tag/v1.2.4) · [更新日志](CHANGELOG.md) · [旧版 v1.1.0 教程](https://github.com/msycn/mkv-srt/blob/949cd0d/README.md)
+[下载 v1.3.0](https://github.com/msycn/mkv-srt/releases/tag/v1.3.0) · [更新日志](CHANGELOG.md) · [旧版 v1.1.0 教程](https://github.com/msycn/mkv-srt/blob/949cd0d/README.md)
 
 > **从 v1.1.0 升级请注意**：现在会递归扫描子目录。覆盖原片和删除每份字幕都要单独确认，默认保留。先备份，再用 `--dry-run` 检查范围。
+
+## v1.3.0 · 年份目录统计与 GB2312 字幕
+
+- 影片所在目录 `Film.(2001)` 对应同级输出目录 `Film.2001`。只去掉四位年份的英文括号，原目录和原件保留。无匹配字幕或目标已存在时跳过。
+- 结尾列出源目录和输出目录，按源目录去重，并分别统计目录数、影片数和成功内封的 GB2312 字幕数。预览只统计计划，不读取编码。
+- 对匹配的 SRT 和 ASS，优先保留有效 UTF-8 及带 BOM 的 UTF-16/32。其他文件尝试用 `iconv` 严格按 GB2312 转成临时 UTF-8 副本，转换失败则跳过该影片并报错。未标明编码时可能误判，请先抽查。Ubuntu 的 iconv 由 libc-bin 提供。
+- 不改写外挂字幕。无括号目录仍逐项确认覆盖和删除，默认保留。
 
 ## Linux AMD64 下载安装
 
 在空目录执行以下命令。请从 Releases 下载，仓库 dist 目录仅存放历史版本。
 
 ```bash
-sudo apt install -y mkvtoolnix wget &&
-url=https://github.com/msycn/mkv-srt/releases/download/v1.2.4 &&
-pkg=mkv-srt-v1.2.4-linux-amd64.tar.gz &&
+sudo apt install -y mkvtoolnix libc-bin wget &&
+url=https://github.com/msycn/mkv-srt/releases/download/v1.3.0 &&
+pkg=mkv-srt-v1.3.0-linux-amd64.tar.gz &&
 wget "$url/$pkg" "$url/$pkg.sha256" &&
 sha256sum -c "$pkg.sha256" &&
 tar -xzf "$pkg" &&
