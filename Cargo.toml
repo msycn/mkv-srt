@@ -1,6 +1,6 @@
 [package]
 name = "srt"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2021"
 description = "将同名多语言 SRT 字幕无损封装到 .New.mkv"
 publish = false

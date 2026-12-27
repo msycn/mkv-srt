@@ -1,8 +1,8 @@
-# mkv-srt · v1.2.3
+# mkv-srt · v1.2.4
 
-Linux 命令行工具 `srt` 使用 MKVToolNix 将同名多语言 SRT 封装到 MKV，保留原有轨道，音视频不重新编码。
+Linux 命令行工具 `srt` 使用 MKVToolNix 将同名多语言 SRT 和简体 ASS 封装到 MKV，保留原有轨道，音视频不重新编码。
 
-[下载 v1.2.3](https://github.com/msycn/mkv-srt/releases/tag/v1.2.3) · [更新日志](CHANGELOG.md) · [旧版 v1.1.0 教程](https://github.com/msycn/mkv-srt/blob/949cd0d/README.md)
+[下载 v1.2.4](https://github.com/msycn/mkv-srt/releases/tag/v1.2.4) · [更新日志](CHANGELOG.md) · [旧版 v1.1.0 教程](https://github.com/msycn/mkv-srt/blob/949cd0d/README.md)
 
 > **从 v1.1.0 升级请注意**：现在会递归扫描子目录。覆盖原片和删除每份字幕都要单独确认，默认保留。先备份，再用 `--dry-run` 检查范围。
 
@@ -12,8 +12,8 @@ Linux 命令行工具 `srt` 使用 MKVToolNix 将同名多语言 SRT 封装到 M
 
 ```bash
 sudo apt install -y mkvtoolnix wget &&
-url=https://github.com/msycn/mkv-srt/releases/download/v1.2.3 &&
-pkg=mkv-srt-v1.2.3-linux-amd64.tar.gz &&
+url=https://github.com/msycn/mkv-srt/releases/download/v1.2.4 &&
+pkg=mkv-srt-v1.2.4-linux-amd64.tar.gz &&
 wget "$url/$pkg" "$url/$pkg.sha256" &&
 sha256sum -c "$pkg.sha256" &&
 tar -xzf "$pkg" &&
@@ -79,5 +79,18 @@ srt "/srv/media/Movie"
 | `Example.S01E01.1080p.h265.fr.srt` | fr | French |
 | `Example.S01E01.1080p.h265.ja.srt` | ja | Japanese |
 
-其他语言按语言代码升序排列，标签采用本机 mkvmerge 语言表中的英文名。可运行 `mkvmerge --list-languages` 查看支持的语言。每种语言只保留一份同名外挂字幕。
+其他语言按语言代码升序排列，标签采用本机 mkvmerge 语言表中的英文名。可运行 `mkvmerge --list-languages` 查看支持的语言。除简体中文外，每种语言只保留一份同名外挂字幕。
 
+
+## 简体中文字幕
+
+同名文件的以下后缀均标记为 `zh-CN`、官方简体。忽略大小写，按下列顺序优先，第一条为唯一默认字幕。多份同时存在时全部内封。
+
+1. `.zh-CN.srt`
+2. `.zh-CN.ass`
+3. `.chs.srt`
+4. `.zho.srt`
+5. `.chs.ass`
+6. `.zho.ass`
+
+ASS 保留原格式和样式，不自动附加外部字体。其他 ASS 后缀暂不处理。每份已封装的字幕在删除前仍需单独确认。
