@@ -48,12 +48,22 @@ for d in pipe mixed; do
     cp zh.srt "$d/X.zh-CN.srt"
 done
 printf 'yes\ny\ny\n' | "$bin" pipe > testlog
+grep -F '合计移除原文件 0 个' testlog
+if grep -q $'\033' testlog; then exit 1; fi
 cmp orig.mkv pipe/X.mkv
 cmp zh.srt pipe/X.en.srt
-python3 "$prompt" "$bin" mixed yes '' y > testlog
+TERM=xterm NO_COLOR=1 python3 "$prompt" "$bin" mixed yes '' y > testlog
+grep -F '已替换原片 1 部  已删除字幕 1 份' testlog
+if grep -q $'\033' testlog; then exit 1; fi
 cmp zh.srt mixed/X.zh-CN.srt
 test ! -e mixed/X.en.srt
-python3 "$prompt" "$bin" Movie y yes y yes y yes yes y > log || { cat log;exit 1; }
+env -u NO_COLOR TERM=xterm python3 "$prompt" "$bin" Movie y yes y yes y yes yes y > log || { cat log;exit 1; }
+grep -q $'\033' log
+grep -F '封装进度 100%' log
+grep -F '单片耗时' log
+grep -F '总耗时' log
+grep -F '已替换原片 3 部  已删除字幕 5 份  合计移除原文件 8 个' log
+if grep -E 'Using the output module|Using the demultiplexer|Multiplexing took|#GUI#' log; then exit 1; fi
 test ! -d "$(dirname "$a")"
 test ! -e "$b.zh-CN.srt"
 test -s "$b.mkv"
@@ -164,3 +174,32 @@ grep invalid library/Bad.2025/X.en.srt
 cmp orig.mkv 'library/Clash.(2001)/Y.mkv'
 test ! -e library/Clash.2001/Y.mkv
 echo PASS
+
+mkdir diagnostics fakebin
+cp orig.mkv diagnostics/X.mkv
+cp zh.srt diagnostics/X.zh-CN.srt
+export REAL_MERGE="$(command -v mkvmerge)"
+cat > fakebin/mkvmerge <<'MOCK'
+#!/bin/bash
+if [[ " $* " == *" --gui-mode "* ]]; then
+    echo "stderr diagnostic" >&2
+    if [[ $KIND == warning ]]; then
+        "$REAL_MERGE" "$@" || exit 2
+        echo '#GUI#warning sample warning'
+        exit 1
+    fi
+    echo '#GUI#error sample error'
+    exit 2
+fi
+exec "$REAL_MERGE" "$@"
+MOCK
+chmod +x fakebin/mkvmerge
+for kind in warning error; do
+    if KIND="$kind" PATH="$PWD/fakebin:$PATH" "$bin" diagnostics > capture 2>&1; then exit 1; fi
+    grep -F "sample $kind" capture
+    grep -F 'stderr diagnostic' capture
+    grep -F '失败 1' capture
+    cmp orig.mkv diagnostics/X.mkv
+    cmp zh.srt diagnostics/X.zh-CN.srt
+    test ! -e diagnostics/X.New.mkv
+done
