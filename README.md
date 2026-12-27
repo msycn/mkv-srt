@@ -1,26 +1,32 @@
-# mkv-srt · v1.3.0
+# mkv-srt · v1.3.2
 
 Linux 命令行工具 `srt` 使用 MKVToolNix 将同名多语言 SRT 和简体 ASS 封装到 MKV，保留原有轨道，音视频不重新编码。
 
-[下载 v1.3.0](https://github.com/msycn/mkv-srt/releases/tag/v1.3.0) · [更新日志](CHANGELOG.md) · [旧版 v1.1.0 教程](https://github.com/msycn/mkv-srt/blob/949cd0d/README.md)
+[下载 v1.3.2](https://github.com/msycn/mkv-srt/releases/tag/v1.3.2)
+
+## v1.3.2 · 年份目录独立改名
+
+- 直接包含源 MKV 的目录会在批处理结束时自动改名，包括传入的目录本身。即使无匹配字幕、封装失败或拒绝覆盖原片，`A.Minecraft.Movie.(2025)` 仍会变为 `A.Minecraft.Movie.2025`。海报、NFO 和其他文件随目录保留。目录改名不弹出删除提示，请先用 `--dry-run` 预览。
+- 同目录多部影片只改名一次。目标已存在则跳过改名，不合并、不覆盖。挂载盘不支持 Linux 无覆盖重命名时报告失败。统计分别显示目录数、涉及影片数、冲突数、改名失败数和无匹配字幕数。
+- 有字幕时先在原目录生成并校验 `.New.mkv`。覆盖原片、删除每份已封装的字幕仍需逐项输入小写 `y` 或 `yes`，默认保留。拒绝覆盖时新旧文件一起随目录改名。
+- 包含 v1.3.1 的 SRT 乱序处理与简体字幕 GB18030 解码修复。
+
+## v1.3.1 · 字幕排序和解码
+
+仅遇到 mkvmerge 的 SRT 起始时间乱序警告时，对 UTF-8 或转码后的临时副本按开始时间稳定排序并重新校验。原件不变，其他警告仍停止该片。简体字幕 GB2312 失败时继续严格尝试 GB18030。转换成功不保证编码识别正确，请抽查。
+
+[更新日志](CHANGELOG.md) · [旧版 v1.1.0 教程](https://github.com/msycn/mkv-srt/blob/949cd0d/README.md)
 
 > **从 v1.1.0 升级请注意**：现在会递归扫描子目录。覆盖原片和删除每份字幕都要单独确认，默认保留。先备份，再用 `--dry-run` 检查范围。
 
-## v1.3.0 · 年份目录统计与 GB2312 字幕
-
-- 影片所在目录 `Film.(2001)` 对应同级输出目录 `Film.2001`。只去掉四位年份的英文括号，原目录和原件保留。无匹配字幕或目标已存在时跳过。
-- 结尾列出源目录和输出目录，按源目录去重，并分别统计目录数、影片数和成功内封的 GB2312 字幕数。预览只统计计划，不读取编码。
-- 对匹配的 SRT 和 ASS，优先保留有效 UTF-8 及带 BOM 的 UTF-16/32。其他文件尝试用 `iconv` 严格按 GB2312 转成临时 UTF-8 副本，转换失败则跳过该影片并报错。未标明编码时可能误判，请先抽查。Ubuntu 的 iconv 由 libc-bin 提供。
-- 不改写外挂字幕。无括号目录仍逐项确认覆盖和删除，默认保留。
-
 ## Linux AMD64 下载安装
 
-在空目录执行以下命令。请从 Releases 下载，仓库 dist 目录仅存放历史版本。
+在空目录中运行以下命令。
 
 ```bash
 sudo apt install -y mkvtoolnix libc-bin wget &&
-url=https://github.com/msycn/mkv-srt/releases/download/v1.3.0 &&
-pkg=mkv-srt-v1.3.0-linux-amd64.tar.gz &&
+url=https://github.com/msycn/mkv-srt/releases/download/v1.3.2 &&
+pkg=mkv-srt-v1.3.2-linux-amd64.tar.gz &&
 wget "$url/$pkg" "$url/$pkg.sha256" &&
 sha256sum -c "$pkg.sha256" &&
 tar -xzf "$pkg" &&
@@ -36,7 +42,7 @@ sudo install -m 755 srt /usr/local/bin/srt &&
 srt --dry-run "/srv/media/Movie"
 ```
 
-检查每项的“另存”“替换”“跳过”和字幕清单。预览只读取目录及文件属性，不生成文件、不删除文件，也不检测能否实际封装。目录使用英文直引号。路径中有英文撇号时请用双引号。
+检查每项的“计划改名”“封装”“跳过”和字幕清单。预览只读取目录及文件属性，不生成文件、不删除文件，也不检测能否实际封装。目录使用英文直引号。路径中有英文撇号时请用双引号。
 
 ## 第二步，正式执行
 
@@ -48,11 +54,11 @@ srt "/srv/media/Movie"
 
 | 影片目录 | 结果 |
 | --- | --- |
-| Movie/2000s/Example.(2001) | 在 Movie/2000s/Example.2001 下生成原文件名的 MKV。原目录的 MKV、SRT 和其他文件不动。 |
+| Movie/2000s/Example.(2001) | 按下行规则处理字幕，再将整个文件夹改名为 Movie/2000s/Example.2001。 |
 | Movie/2000s/Example.2001 | 在原目录内先写临时文件，校验通过后保存为同名 .New.mkv，经确认后重命名替换原片，最后逐项确认删除本次成功内封的字幕。 |
 | 只含非年份括号的目录 | 跳过，避免误改片名。 |
 
-只去掉四位数字年份两侧的英文括号。不搬移海报、NFO 或其他文件。目标文件已存在时不覆盖，已有 .New.mkv 不作为输入。无匹配字幕时跳过，不生成新目录。需要预留成品所占空间。
+只去掉四位数字年份两侧的英文括号。其他文件随目录一起改名。目标文件已存在时不覆盖，已有 .New.mkv 不作为输入。无匹配字幕只跳过封装。需要预留成品所占空间。
 
 ## 匹配和排序
 
