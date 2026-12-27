@@ -18,9 +18,9 @@ use std::{
 const HELP: &str = "\
 用法  srt [--dry-run] [目录]
 递归扫描目录，跳过无同名字幕的影片和符号链接。优先 zh-CN。zh-CN、chs、zho 的 SRT 和 ASS 均识别为官方简体。
-影片目录含 (年份) 时输出到去掉年份括号的同级目录，保留原件。
-无括号时逐项确认替换 MKV 和删除字幕 (y/N)，仅终端输入 y 或 yes 同意。
-GB2312 字幕通过 iconv 转成 UTF-8 临时副本，原件不改写。
+含 MKV 的目录去掉四位年份括号，无字幕或封装失败也会改名。目标存在则不改名。
+逐项确认替换 MKV 和删除字幕 (y/N)，仅终端输入 y 或 yes 同意。
+GB2312 及简体 GB18030 字幕通过 iconv 转成 UTF-8 临时副本，原件不改写。
   --dry-run     只预览文件名匹配，不读取媒体内容，不写入
   -h, --help    显示帮助
   -V, --version 显示版本";
@@ -170,7 +170,7 @@ struct Job {
     video: PathBuf,
     subs: Vec<Sub>,
     output: PathBuf,
-    replace: bool,
+    year_dir: Option<PathBuf>,
 }
 
 impl Job {
@@ -191,15 +191,12 @@ impl Job {
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(normalize);
-        let replace = normalized.is_none();
-        let output = match normalized {
-            Some(name) => parent.with_file_name(name).join(video.file_name()?),
-            None => video.with_extension("New.mkv"),
-        };
+        let year_dir = normalized.map(|name| parent.with_file_name(name));
+        let output = video.with_extension("New.mkv");
         Some(Self {
             subs: Vec::new(),
             output,
-            replace,
+            year_dir,
             video,
         })
     }
@@ -495,8 +492,7 @@ fn verify(before: &Media, after: &Media, subs: &[Sub]) -> Result<()> {
     Ok(())
 }
 
-fn check_subtitle(path: &Path) -> Result<()> {
-    let info = identify(path)?;
+fn check_subtitle(path: &Path, info: Media) -> Result<()> {
     ensure!(info.warnings.is_empty(), "字幕读取警告，保留原件");
     ensure!(
         info.tracks.len() == 1
@@ -514,37 +510,103 @@ fn check_subtitle(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn prepare(path: &Path) -> Result<Option<tempfile::NamedTempFile>> {
-    let bytes = fs::read(path)?;
-    if bytes.starts_with(&[0xff, 0xfe])
-        || bytes.starts_with(&[0xfe, 0xff])
-        || bytes.starts_with(&[0, 0, 0xfe, 0xff])
-        || std::str::from_utf8(&bytes).is_ok()
-    {
-        check_subtitle(path)?;
-        return Ok(None);
+fn sorted_srt(bytes: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(bytes)?
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut entries = Vec::new();
+    let mut lines = text.lines().peekable();
+    while lines.peek().is_some() {
+        let block: Vec<_> = lines
+            .by_ref()
+            .take_while(|l| !l.trim().is_empty())
+            .collect();
+        if block.is_empty() {
+            continue;
+        }
+        let start = usize::from(block[0].trim().parse::<u64>().is_ok());
+        ensure!(block.len() >= start + 2, "字幕块不完整，保留原件");
+        let (stamp, _) = block[start].split_once("-->").context("字幕时间行无效")?;
+        let parts = stamp
+            .trim()
+            .split([':', ',', '.'])
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()?;
+        ensure!(
+            parts.len() == 4 && parts[1] < 60 && parts[2] < 60 && parts[3] < 1000,
+            "字幕起始时间无效"
+        );
+        entries.push((parts, block[start..].join("\n")));
     }
-    let mut copy = tempfile::Builder::new()
-        .prefix("srt-utf8-")
-        .suffix(if is_ass(path) { ".ass" } else { ".srt" })
-        .tempfile()?;
-    let result = Command::new("iconv")
-        .args(["-f", "GB2312", "-t", "UTF-8"])
-        .stdin(fs::File::open(path)?)
-        .stdout(copy.reopen()?)
-        .output()
-        .context("无法启动 iconv，请安装 libc-bin")?;
-    ensure!(
-        result.status.success(),
-        "GB2312 转换失败，保留原件 {:?}",
-        path
-    );
-    copy.flush()?;
-    check_subtitle(copy.path())?;
-    println!("  [GB2312 → UTF-8] {:?}", path);
-    Ok(Some(copy))
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (i, (_, body)) in entries.iter().enumerate() {
+        writeln!(out, "{}\n{}\n", i + 1, body)?;
+    }
+    Ok(out)
 }
 
+fn temporary_sub(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix("srt-")
+        .suffix(if is_ass(path) { ".ass" } else { ".srt" })
+        .tempfile()?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    Ok(tmp)
+}
+
+fn prepare(sub: &Sub, conversions: &mut usize) -> Result<Option<tempfile::NamedTempFile>> {
+    let path = &sub.path;
+    let mut bytes = fs::read(path)?;
+    let mut copy = None;
+    if !bytes.starts_with(&[0xff, 0xfe])
+        && !bytes.starts_with(&[0xfe, 0xff])
+        && !bytes.starts_with(&[0, 0, 0xfe, 0xff])
+        && std::str::from_utf8(&bytes).is_err()
+    {
+        let mut error = String::new();
+        let encodings: &[&str] = if sub.lang == "zh-CN" {
+            &["GB2312", "GB18030"]
+        } else {
+            &["GB2312"]
+        };
+        for &encoding in encodings {
+            let result = Command::new("iconv")
+                .args(["-f", encoding, "-t", "UTF-8"])
+                .stdin(fs::File::open(path)?)
+                .output()
+                .context("无法启动 iconv，请安装 libc-bin")?;
+            if result.status.success() {
+                bytes = result.stdout;
+                copy = Some(temporary_sub(path, &bytes)?);
+                *conversions += 1;
+                println!("  [按 {encoding} → UTF-8] {:?}，请抽查文字", path);
+                break;
+            }
+            error = format!(
+                "{encoding}: {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            );
+        }
+        ensure!(
+            copy.is_some(),
+            "GB2312 转换失败，保留原件 {:?}，最后尝试 {error}",
+            path
+        );
+    }
+    let input = copy.as_ref().map_or(path.as_path(), |f| f.path());
+    let info = identify(input)?;
+    if !is_ass(path) && !info.warnings.is_empty() && info.warnings.iter().all(|w| w.trim_end().ends_with("The start timestamp is smaller than that of the previous entry. All entries from this file will be sorted by their start time.")) {
+        let sorted=temporary_sub(path,&sorted_srt(&bytes)?)?;
+        check_subtitle(sorted.path(),identify(sorted.path())?)?;
+        println!("  [已按开始时间排序] {:?}，仅使用临时副本",path);
+        return Ok(Some(sorted));
+    }
+    check_subtitle(input, info)?;
+    Ok(copy)
+}
 enum Outcome {
     Skipped,
     Preview,
@@ -577,7 +639,7 @@ fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome>
         return Ok(Outcome::Skipped);
     }
     let parent = job.video.parent().context("无父目录")?;
-    if job.replace
+    if job.year_dir.is_none()
         && parent
             .file_name()
             .is_some_and(|n| n.to_string_lossy().contains(['(', ')']))
@@ -621,25 +683,19 @@ fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome>
         );
         files.push((&sub.path, meta));
     }
-    if job.replace {
-        println!(
-            "  [替换] {} → {}，然后逐项确认是否删除上列 {} 份字幕",
-            job.output.display(),
-            job.video.display(),
-            job.subs.len()
-        );
-    } else {
-        println!("  [另存] {}，保留源文件及字幕", job.output.display());
-    }
+    println!(
+        "  [封装] {}，确认后才能覆盖原片及逐项删除字幕",
+        job.output.display()
+    );
     if preview {
         return Ok(Outcome::Preview);
     }
     let converted = job
         .subs
         .iter()
-        .map(|sub| prepare(&sub.path))
+        .map(|sub| prepare(sub, conversions))
         .collect::<Result<Vec<_>>>()?;
-    *conversions = converted.iter().flatten().count();
+
     let source = identify(&job.video)?;
     ensure!(
         source.container.kind == "Matroska" && source.tracks.iter().any(|t| t.kind == "video"),
@@ -677,7 +733,7 @@ fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome>
     let staged = fs::metadata(&temp)?;
     temp.persist_noclobber(&job.output)
         .context("无法安全保存成品，未覆盖已有文件")?;
-    if job.replace {
+    {
         sync_dir(dir)?;
         if !confirm("用已校验的 New 文件覆盖原片，原片将被删除", &job.video)? {
             println!("  [保留] 原片和全部字幕未动，成品 {:?}", job.output);
@@ -784,6 +840,68 @@ fn scan(root: &Path, names: &Languages) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
+#[derive(Default)]
+struct Renames {
+    done: usize,
+    conflicts: usize,
+    errors: usize,
+    movies: usize,
+}
+
+fn rename_movies(jobs: &[Job], preview: bool) -> Renames {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    let mut dirs = std::collections::BTreeMap::new();
+    for job in jobs {
+        if let Some(dst) = &job.year_dir {
+            *dirs
+                .entry((job.video.parent().unwrap(), dst))
+                .or_insert(0usize) += 1;
+        }
+    }
+    let mut stats = Renames::default();
+    // 先处理深层目录，避免父目录改名使尚未执行的路径失效。
+    for ((src, dst), count) in dirs.into_iter().rev() {
+        if stopped() {
+            break;
+        }
+        let action = || -> Result<bool> {
+            ensure!(src.symlink_metadata()?.is_dir(), "原目录已变化");
+            if occupied(dst)? {
+                return Ok(false);
+            }
+            if !preview {
+                match renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE) {
+                    Ok(()) => {}
+                    Err(rustix::io::Errno::EXIST) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(true)
+        };
+        match action() {
+            Ok(true) => {
+                stats.done += 1;
+                stats.movies += count;
+                println!(
+                    "[{}] {:?} → {:?}",
+                    if preview { "计划改名" } else { "已改名" },
+                    src,
+                    dst
+                );
+            }
+            Ok(false) => {
+                stats.conflicts += 1;
+                println!("[跳过改名] 目标已存在 {:?} → {:?}", src, dst);
+            }
+            Err(e) => {
+                stats.errors += 1;
+                eprintln!("[改名失败] {:?} → {:?} {e:#}", src, dst);
+            }
+        }
+    }
+    stats
+}
+
 fn run() -> Result<ExitCode> {
     let Some((dir, preview)) = options()? else {
         return Ok(ExitCode::SUCCESS);
@@ -807,14 +925,17 @@ fn run() -> Result<ExitCode> {
     }
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     let (mut done, mut warnings, mut skipped, mut failed) = (0, 0, 0, 0);
-    let mut year_dirs = std::collections::BTreeMap::new();
+    let mut no_subs = 0;
     let mut converted_count = 0;
-    let mut year_count = 0;
+
     for (index, job) in jobs.iter().enumerate() {
         if stopped() {
             break;
         }
         println!("\n[{}/{}] {}", index + 1, jobs.len(), job.video.display());
+        if job.subs.is_empty() {
+            no_subs += 1;
+        }
         let mut conversions = 0;
         let outcome = process(job, preview, &mut conversions);
         if matches!(
@@ -822,10 +943,6 @@ fn run() -> Result<ExitCode> {
             Ok(Outcome::Done | Outcome::Preview | Outcome::Warning)
         ) {
             converted_count += conversions;
-            if !job.replace {
-                year_count += 1;
-                year_dirs.insert(job.video.parent().unwrap(), job.output.parent().unwrap());
-            }
         }
         match outcome {
             Ok(Outcome::Done | Outcome::Preview) => done += 1,
@@ -843,23 +960,25 @@ fn run() -> Result<ExitCode> {
     }
     let label = if preview { "待封装" } else { "已封装" };
     println!("\n{label} {done}（含警告 {warnings}）  跳过 {skipped}  失败 {failed}");
+    let stats = rename_movies(&jobs, preview);
     println!(
-        "年份去括号目录 {} 个，涉及影片 {} 部",
-        year_dirs.len(),
-        year_count
+        "年份去括号目录 {} 个，涉及影片 {} 部（{}）  目标冲突 {}  改名失败 {}  无匹配字幕 {}",
+        stats.done,
+        stats.movies,
+        if preview { "计划" } else { "成功" },
+        stats.conflicts,
+        stats.errors,
+        no_subs
     );
-    for (src, dst) in year_dirs {
-        println!("  {:?} → {:?}", src, dst);
-    }
     if preview {
         println!("预览不检查字幕编码");
     } else {
-        println!("GB2312 → UTF-8 已封装 {} 份字幕", converted_count);
+        println!("GB2312/GB18030 → UTF-8 已封装 {} 份字幕", converted_count);
     }
     if stopped() {
         eprintln!("已中止，完成的文件已保留。");
         Ok(ExitCode::from(130))
-    } else if failed > 0 {
+    } else if failed > 0 || stats.errors > 0 {
         Ok(ExitCode::FAILURE)
     } else {
         Ok(ExitCode::SUCCESS)
