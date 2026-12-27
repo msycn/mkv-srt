@@ -98,3 +98,30 @@ for suffix in zh-CN.srt chs.srt zho.srt zh-CN.ass zho.ass chs.ass; do
     mkvmerge -J "aliases/$suffix.New.mkv" | jq -e --arg codec "$codec" '.tracks[2].properties | .language_ietf=="zh-CN" and .track_name=="官方简体" and .default_track and .codec_id==$codec'
 done
 mkvmerge -J aliases/Mixed.New.mkv | jq -e '[.tracks[]|select(.type=="subtitles")|.properties] as $s | ($s|length)==7 and ($s[:6]|all(.language_ietf=="zh-CN" and .track_name=="官方简体")) and $s[0].default_track and $s[0].codec_id=="S_TEXT/UTF8" and ([$s[]|select(.default_track)]|length==1)'
+
+mkdir -p 'years/Film.(2001)'
+for fmt in ass srt; do
+    base="years/Film.(2001)/Movie-$fmt"
+    cp orig.mkv "$base.mkv"
+    iconv -f UTF-8 -t GB2312 "zh.$fmt" > "$base.chs.$fmt"
+done
+digest_years(){ sha256sum years/Film.\(2001\)/*; }
+digest_years > expected-years
+"$bin" --dry-run years > plan
+grep -F '年份去括号目录 1 个，涉及影片 2 部' plan
+test ! -d years/Film.2001
+"$bin" years > converted
+grep -F '年份去括号目录 1 个，涉及影片 2 部' converted
+grep -F 'GB2312 → UTF-8 已封装 2 份字幕' converted
+digest_years | cmp - expected-years
+for fmt in ass srt; do
+    mkvextract "years/Film.2001/Movie-$fmt.mkv" tracks "2:out.$fmt" >/dev/null
+    grep -F '中文字幕测试' "out.$fmt"
+done
+mkdir invalid
+cp orig.mkv invalid/X.mkv
+printf '\200' >> invalid/X.chs.srt
+if "$bin" invalid > rejected 2>&1; then exit 1; fi
+grep -F 'GB2312 转换失败' rejected
+cmp orig.mkv invalid/X.mkv
+test ! -e invalid/X.New.mkv
