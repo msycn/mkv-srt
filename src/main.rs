@@ -12,7 +12,7 @@ use std::{
         OnceLock,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const HELP: &str = "\
@@ -329,7 +329,7 @@ fn identify(path: &Path) -> Result<Media> {
         media.errors.join(" / ")
     );
     for warning in &media.warnings {
-        eprintln!("[警告] {}  {warning}", path.display());
+        eprintln!("{} {}  {warning}", alert("[警告]", 33), path.display());
     }
     Ok(media)
 }
@@ -342,10 +342,7 @@ fn mux_command(
     converted: &[Option<tempfile::NamedTempFile>],
 ) -> Command {
     let mut cmd = mkvmerge();
-    // SSH 终端保留逐集进度。重定向到日志时省略 mkvmerge 的进度和冗长的轨道说明。
-    if !io::stdout().is_terminal() {
-        cmd.arg("--quiet");
-    }
+    cmd.arg("--gui-mode");
     // 只在本机版本明确支持时关闭 HEVC 参数集重排，避免改写关键帧的头部。
     let hevc = source
         .tracks
@@ -408,27 +405,120 @@ fn mux_command(
     cmd
 }
 
-fn run_mux(mut command: Command) -> Result<bool> {
-    ensure!(!stopped(), "已中止");
-    let mut child = command.spawn().context("启动封装失败")?;
-    loop {
-        if stopped() {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("已中止");
-        }
-        if let Some(status) = child.try_wait()? {
-            // mkvmerge 退出码 1 表示完成但有警告，此时仍要验证成品。
-            return match status.code() {
-                Some(0) => Ok(false),
-                Some(1) => Ok(true),
-                _ => bail!("mkvmerge 封装失败（{status}）"),
-            };
-        }
-        thread::sleep(Duration::from_millis(150));
+fn paint(text: &str, color: u8, terminal: bool) -> String {
+    if terminal && env::var_os("NO_COLOR").is_none() && env::var("TERM").as_deref() != Ok("dumb") {
+        format!("\x1b[{color}m{text}\x1b[0m")
+    } else {
+        text.to_owned()
     }
 }
+fn tag(text: &str, color: u8) -> String {
+    paint(text, color, io::stdout().is_terminal())
+}
+fn alert(text: &str, color: u8) -> String {
+    paint(text, color, io::stderr().is_terminal())
+}
 
+#[derive(Default)]
+struct Changes {
+    replaced: usize,
+    deleted: usize,
+    delete_errors: usize,
+}
+
+fn routine(line: &str) -> bool {
+    line.starts_with("mkvmerge v")
+        || (line.starts_with('\'')
+            && (line.contains(": Using the demultiplexer for the format ")
+                || line.contains(": Using the output module for the format ")))
+        || (line.starts_with("The file '") && line.ends_with("has been opened for writing."))
+        || line == "The cue entries (the index) are being written..."
+        || line.starts_with("Multiplexing took ")
+}
+
+fn read_mux(stream: std::process::ChildStdout) -> Result<bool> {
+    use std::io::{BufRead, BufReader};
+    let tty = io::stdout().is_terminal();
+    let mut last = None;
+    let mut pending = false;
+    let mut warned = false;
+    let mut error = false;
+    for raw in BufReader::new(stream).split(b'\n') {
+        let raw = raw?;
+        let text = String::from_utf8_lossy(&raw);
+        let line = text.trim();
+        if let Some(pct) = line
+            .strip_prefix("#GUI#progress ")
+            .and_then(|s| s.strip_suffix('%'))
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|n| *n <= 100)
+        {
+            if last != Some(pct) && (tty || pct == 100 || last.is_none_or(|n| pct / 10 != n / 10)) {
+                let msg = tag(&format!("  封装进度 {pct:3}%"), 36);
+                if tty && pct < 100 {
+                    print!("\r{msg}");
+                    io::stdout().flush()?;
+                    pending = true;
+                } else {
+                    println!("{}{msg}", if pending { "\r" } else { "" });
+                    pending = false;
+                }
+                last = Some(pct);
+            }
+            continue;
+        }
+        if line.is_empty() || routine(line) {
+            continue;
+        }
+        if pending {
+            println!();
+            pending = false;
+        }
+        if let Some(msg) = line.strip_prefix("#GUI#warning") {
+            warned = true;
+            eprintln!("{}{}", alert("[警告]", 33), msg);
+        } else if let Some(msg) = line.strip_prefix("#GUI#error") {
+            error = true;
+            eprintln!("{}{}", alert("[错误]", 31), msg);
+        } else {
+            eprintln!("{line}");
+        }
+    }
+    if pending {
+        println!();
+    }
+    ensure!(!error, "mkvmerge 报错，保留原件");
+    Ok(warned)
+}
+
+fn run_mux(mut command: Command) -> Result<bool> {
+    ensure!(!stopped(), "已中止");
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("启动封装失败")?;
+    let stream = child.stdout.take().context("无法读取封装进度")?;
+    let reader = thread::spawn(move || read_mux(stream));
+    let status = loop {
+        if stopped() {
+            let _ = child.kill();
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(80));
+    };
+    let warned = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("读取封装日志失败"))??;
+    ensure!(!stopped(), "已中止");
+    match status.code() {
+        Some(0) => Ok(warned),
+        Some(1) => Ok(true),
+        _ => bail!("mkvmerge 封装失败（{status}）"),
+    }
+}
 fn subtitle_index(media: &Media) -> usize {
     media
         .tracks
@@ -618,7 +708,7 @@ fn confirm(action: &str, path: &Path) -> Result<bool> {
     ensure!(!stopped(), "已中止");
     let input = io::stdin();
     let mut out = io::stderr().lock();
-    write!(out, "  {} {:?}？(y/N) ", action, path)?;
+    write!(out, "  {} {:?}？(y/N) ", alert(action, 33), path)?;
     out.flush()?;
     if !input.is_terminal() || !io::stderr().is_terminal() {
         writeln!(out, "非交互环境，默认保留")?;
@@ -629,13 +719,22 @@ fn confirm(action: &str, path: &Path) -> Result<bool> {
     Ok(!stopped() && matches!(line.as_str(), "y\n" | "yes\n"))
 }
 
-fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome> {
+fn process(
+    job: &Job,
+    preview: bool,
+    conversions: &mut usize,
+    changes: &mut Changes,
+) -> Result<Outcome> {
     if occupied(&job.output)? {
-        println!("  [跳过] 目标已存在  {}", job.output.display());
+        println!(
+            "  {} 目标已存在  {}",
+            tag("[跳过]", 33),
+            job.output.display()
+        );
         return Ok(Outcome::Skipped);
     }
     if job.subs.is_empty() {
-        println!("  [跳过] 无匹配的语言字幕");
+        println!("  {} 无匹配的语言字幕", tag("[跳过]", 33));
         return Ok(Outcome::Skipped);
     }
     let parent = job.video.parent().context("无父目录")?;
@@ -644,7 +743,7 @@ fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome>
             .file_name()
             .is_some_and(|n| n.to_string_lossy().contains(['(', ')']))
     {
-        println!("  [跳过] 非年份括号目录，保留原件");
+        println!("  {} 非年份括号目录，保留原件", tag("[跳过]", 33));
         return Ok(Outcome::Skipped);
     }
     ensure!(
@@ -736,7 +835,11 @@ fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome>
     {
         sync_dir(dir)?;
         if !confirm("用已校验的 New 文件覆盖原片，原片将被删除", &job.video)? {
-            println!("  [保留] 原片和全部字幕未动，成品 {:?}", job.output);
+            println!(
+                "  {} 原片和全部字幕未动，成品 {:?}",
+                tag("[保留]", 36),
+                job.output
+            );
             return Ok(Outcome::Done);
         }
         unchanged(&job.output, &staged)?;
@@ -746,6 +849,7 @@ fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome>
         }
         ensure!(!stopped(), "已中止，保留 New 文件");
         fs::rename(&job.output, &job.video).context("替换失败，保留 New 文件与原件")?;
+        changes.replaced += 1;
         sync_dir(dir)?;
         unchanged(&job.video, &staged)?;
         for (path, initial) in files {
@@ -753,7 +857,7 @@ fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome>
                 return Ok(Outcome::Warning);
             }
             if !confirm("删除已内封的字幕", path)? {
-                println!("  [保留] {:?}", path);
+                println!("  {} {:?}", tag("[保留]", 36), path);
                 continue;
             }
             unchanged(&job.video, &staged)?;
@@ -761,13 +865,15 @@ fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome>
                 ensure!(!stopped(), "已中止");
                 Ok(fs::remove_file(path)?)
             }) {
+                changes.delete_errors += 1;
                 eprintln!("影片已替换，字幕未完全清理 {} {e}", path.display());
                 return Ok(Outcome::Warning);
             }
+            changes.deleted += 1;
         }
         sync_dir(dir)?;
     }
-    println!("  [完成] 已封装 {} 条字幕", job.subs.len());
+    println!("  {} 已封装 {} 条字幕", tag("[完成]", 32), job.subs.len());
     Ok(Outcome::Done)
 }
 
@@ -891,11 +997,11 @@ fn rename_movies(jobs: &[Job], preview: bool) -> Renames {
             }
             Ok(false) => {
                 stats.conflicts += 1;
-                println!("[跳过改名] 目标已存在 {:?} → {:?}", src, dst);
+                println!("{} 目标已存在 {:?} → {:?}", tag("[跳过改名]", 33), src, dst);
             }
             Err(e) => {
                 stats.errors += 1;
-                eprintln!("[改名失败] {:?} → {:?} {e:#}", src, dst);
+                eprintln!("{} {:?} → {:?} {e:#}", alert("[改名失败]", 31), src, dst);
             }
         }
     }
@@ -906,6 +1012,9 @@ fn run() -> Result<ExitCode> {
     let Some((dir, preview)) = options()? else {
         return Ok(ExitCode::SUCCESS);
     };
+    let started = Instant::now();
+    let mut changes = Changes::default();
+    let mut tracks = 0;
     let mut jobs = scan(&dir, &languages()?)?;
     jobs.sort_by(|a, b| a.video.cmp(&b.video));
     println!(
@@ -921,7 +1030,6 @@ fn run() -> Result<ExitCode> {
             .output()
             .context("请先安装 MKVToolNix，Ubuntu 可运行 sudo apt install mkvtoolnix")?;
         ensure!(version.status.success(), "mkvmerge 无法正常运行");
-        println!("{}", String::from_utf8_lossy(&version.stdout).trim());
     }
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     let (mut done, mut warnings, mut skipped, mut failed) = (0, 0, 0, 0);
@@ -937,11 +1045,16 @@ fn run() -> Result<ExitCode> {
             no_subs += 1;
         }
         let mut conversions = 0;
-        let outcome = process(job, preview, &mut conversions);
+        let timer = Instant::now();
+        let outcome = process(job, preview, &mut conversions, &mut changes);
+        if !preview {
+            println!("  单片耗时 {:.2} 秒", timer.elapsed().as_secs_f64());
+        }
         if matches!(
             outcome,
             Ok(Outcome::Done | Outcome::Preview | Outcome::Warning)
         ) {
+            tracks += job.subs.len();
             converted_count += conversions;
         }
         match outcome {
@@ -954,13 +1067,31 @@ fn run() -> Result<ExitCode> {
             Err(_) if stopped() => break,
             Err(e) => {
                 failed += 1;
-                eprintln!("  [失败] {}  {e:#}", job.video.display());
+                eprintln!("  {} {}  {e:#}", alert("[失败]", 31), job.video.display());
             }
         }
     }
-    let label = if preview { "待封装" } else { "已封装" };
-    println!("\n{label} {done}（含警告 {warnings}）  跳过 {skipped}  失败 {failed}");
     let stats = rename_movies(&jobs, preview);
+    println!(
+        "\n{}",
+        tag(
+            if preview {
+                "━━ 预览汇总 ━━"
+            } else {
+                "━━ 处理汇总 ━━"
+            },
+            36
+        )
+    );
+    let label = if preview { "待封装" } else { "已封装" };
+    println!(
+        "扫描 {} 部  {}（含清理警告 {warnings}）  {}  {}  字幕 {tracks} 条",
+        jobs.len(),
+        tag(&format!("{label} {done}"), 32),
+        tag(&format!("跳过 {skipped}"), 33),
+        tag(&format!("失败 {failed}"), 31)
+    );
+
     println!(
         "年份去括号目录 {} 个，涉及影片 {} 部（{}）  目标冲突 {}  改名失败 {}  无匹配字幕 {}",
         stats.done,
@@ -973,8 +1104,19 @@ fn run() -> Result<ExitCode> {
     if preview {
         println!("预览不检查字幕编码");
     } else {
+        println!(
+            "已替换原片 {} 部  已删除字幕 {} 份  合计移除原文件 {} 个  字幕清理失败 {} 份",
+            changes.replaced,
+            changes.deleted,
+            changes.replaced + changes.deleted,
+            changes.delete_errors
+        );
         println!("GB2312/GB18030 → UTF-8 已封装 {} 份字幕", converted_count);
     }
+    println!(
+        "总耗时 {:.2} 秒（含等待确认）",
+        started.elapsed().as_secs_f64()
+    );
     if stopped() {
         eprintln!("已中止，完成的文件已保留。");
         Ok(ExitCode::from(130))
@@ -987,7 +1129,7 @@ fn run() -> Result<ExitCode> {
 
 fn main() -> ExitCode {
     run().unwrap_or_else(|e| {
-        eprintln!("[错误] {e:#}");
+        eprintln!("{} {e:#}", alert("[错误]", 31));
         ExitCode::from(2)
     })
 }
