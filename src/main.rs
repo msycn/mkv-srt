@@ -1,4 +1,4 @@
-//! Linux 版 MKV 批量内封工具。运行时只调用 MKVToolNix 的 mkvmerge。
+//! Linux 版 MKV 批量内封工具。使用 mkvmerge 和 iconv。
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -20,6 +20,7 @@ const HELP: &str = "\
 递归扫描目录，跳过无同名字幕的影片和符号链接。优先 zh-CN。zh-CN、chs、zho 的 SRT 和 ASS 均识别为官方简体。
 影片目录含 (年份) 时输出到去掉年份括号的同级目录，保留原件。
 无括号时逐项确认替换 MKV 和删除字幕 (y/N)，仅终端输入 y 或 yes 同意。
+GB2312 字幕通过 iconv 转成 UTF-8 临时副本，原件不改写。
   --dry-run     只预览文件名匹配，不读取媒体内容，不写入
   -h, --help    显示帮助
   -V, --version 显示版本";
@@ -337,7 +338,12 @@ fn identify(path: &Path) -> Result<Media> {
 }
 
 // 按文件分别设置轨道标志。SRT 的 0 号轨与原 MKV 的 0 号轨相互独立。
-fn mux_command(job: &Job, source: &Media, temp: &Path) -> Command {
+fn mux_command(
+    job: &Job,
+    source: &Media,
+    temp: &Path,
+    converted: &[Option<tempfile::NamedTempFile>],
+) -> Command {
     let mut cmd = mkvmerge();
     // SSH 终端保留逐集进度。重定向到日志时省略 mkvmerge 的进度和冗长的轨道说明。
     if !io::stdout().is_terminal() {
@@ -396,7 +402,11 @@ fn mux_command(job: &Job, source: &Media, temp: &Path) -> Command {
                 "--forced-display-flag",
                 "0:0",
             ])
-            .arg(&sub.path);
+            .arg(
+                converted[pos]
+                    .as_ref()
+                    .map_or(sub.path.as_path(), |f| f.path()),
+            );
     }
     cmd
 }
@@ -501,17 +511,38 @@ fn check_subtitle(path: &Path) -> Result<()> {
         "字幕格式与扩展名不符：{}",
         path.display()
     );
-    // 带 UTF-16/32 BOM 的文件由 mkvmerge 自动识别，其他文件必须是有效的 UTF-8。
-    let bytes = fs::read(path)?;
-    let bom = bytes.starts_with(&[0xff, 0xfe])
-        || bytes.starts_with(&[0xfe, 0xff])
-        || bytes.starts_with(&[0, 0, 0xfe, 0xff]);
-    ensure!(
-        bom || std::str::from_utf8(&bytes).is_ok(),
-        "字幕编码无法确认，请先将 {} 转为 UTF-8",
-        path.display()
-    );
     Ok(())
+}
+
+fn prepare(path: &Path) -> Result<Option<tempfile::NamedTempFile>> {
+    let bytes = fs::read(path)?;
+    if bytes.starts_with(&[0xff, 0xfe])
+        || bytes.starts_with(&[0xfe, 0xff])
+        || bytes.starts_with(&[0, 0, 0xfe, 0xff])
+        || std::str::from_utf8(&bytes).is_ok()
+    {
+        check_subtitle(path)?;
+        return Ok(None);
+    }
+    let mut copy = tempfile::Builder::new()
+        .prefix("srt-utf8-")
+        .suffix(if is_ass(path) { ".ass" } else { ".srt" })
+        .tempfile()?;
+    let result = Command::new("iconv")
+        .args(["-f", "GB2312", "-t", "UTF-8"])
+        .stdin(fs::File::open(path)?)
+        .stdout(copy.reopen()?)
+        .output()
+        .context("无法启动 iconv，请安装 libc-bin")?;
+    ensure!(
+        result.status.success(),
+        "GB2312 转换失败，保留原件 {:?}",
+        path
+    );
+    copy.flush()?;
+    check_subtitle(copy.path())?;
+    println!("  [GB2312 → UTF-8] {:?}", path);
+    Ok(Some(copy))
 }
 
 enum Outcome {
@@ -536,7 +567,7 @@ fn confirm(action: &str, path: &Path) -> Result<bool> {
     Ok(!stopped() && matches!(line.as_str(), "y\n" | "yes\n"))
 }
 
-fn process(job: &Job, preview: bool) -> Result<Outcome> {
+fn process(job: &Job, preview: bool, conversions: &mut usize) -> Result<Outcome> {
     if occupied(&job.output)? {
         println!("  [跳过] 目标已存在  {}", job.output.display());
         return Ok(Outcome::Skipped);
@@ -603,9 +634,12 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
     if preview {
         return Ok(Outcome::Preview);
     }
-    for sub in &job.subs {
-        check_subtitle(&sub.path)?;
-    }
+    let converted = job
+        .subs
+        .iter()
+        .map(|sub| prepare(&sub.path))
+        .collect::<Result<Vec<_>>>()?;
+    *conversions = converted.iter().flatten().count();
     let source = identify(&job.video)?;
     ensure!(
         source.container.kind == "Matroska" && source.tracks.iter().any(|t| t.kind == "video"),
@@ -627,7 +661,7 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         .tempfile_in(dir)
         .context("无法在电影目录创建临时文件")?
         .into_temp_path();
-    let warned = run_mux(mux_command(job, &source, &temp))?;
+    let warned = run_mux(mux_command(job, &source, &temp, &converted))?;
     let result = identify(&temp)?;
     verify(&source, &result, &job.subs)?;
     ensure!(
@@ -773,12 +807,27 @@ fn run() -> Result<ExitCode> {
     }
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     let (mut done, mut warnings, mut skipped, mut failed) = (0, 0, 0, 0);
+    let mut year_dirs = std::collections::BTreeMap::new();
+    let mut converted_count = 0;
+    let mut year_count = 0;
     for (index, job) in jobs.iter().enumerate() {
         if stopped() {
             break;
         }
         println!("\n[{}/{}] {}", index + 1, jobs.len(), job.video.display());
-        match process(job, preview) {
+        let mut conversions = 0;
+        let outcome = process(job, preview, &mut conversions);
+        if matches!(
+            outcome,
+            Ok(Outcome::Done | Outcome::Preview | Outcome::Warning)
+        ) {
+            converted_count += conversions;
+            if !job.replace {
+                year_count += 1;
+                year_dirs.insert(job.video.parent().unwrap(), job.output.parent().unwrap());
+            }
+        }
+        match outcome {
             Ok(Outcome::Done | Outcome::Preview) => done += 1,
             Ok(Outcome::Warning) => {
                 done += 1;
@@ -794,6 +843,19 @@ fn run() -> Result<ExitCode> {
     }
     let label = if preview { "待封装" } else { "已封装" };
     println!("\n{label} {done}（含警告 {warnings}）  跳过 {skipped}  失败 {failed}");
+    println!(
+        "年份去括号目录 {} 个，涉及影片 {} 部",
+        year_dirs.len(),
+        year_count
+    );
+    for (src, dst) in year_dirs {
+        println!("  {:?} → {:?}", src, dst);
+    }
+    if preview {
+        println!("预览不检查字幕编码");
+    } else {
+        println!("GB2312 → UTF-8 已封装 {} 份字幕", converted_count);
+    }
     if stopped() {
         eprintln!("已中止，完成的文件已保留。");
         Ok(ExitCode::from(130))
