@@ -1,8 +1,13 @@
-# mkv-srt · v1.3.2
+# mkv-srt · v1.3.3
 
 Linux 命令行工具 `srt` 使用 MKVToolNix 将同名多语言 SRT 和简体 ASS 封装到 MKV，保留原有轨道，音视频不重新编码。
 
-[下载 v1.3.2](https://github.com/msycn/mkv-srt/releases/tag/v1.3.2)
+## v1.3.3 · 中文终端进度与处理汇总
+
+- 使用 mkvmerge 实际报告的进度，过滤常规英文轨道说明。100% 表示封装写入进度，随后还要校验。警告、错误和未知诊断仍显示。短片可能直接跳到 100%。
+- 交互终端显示彩色状态，重定向自动取消颜色并减少进度行。可执行 `NO_COLOR=1 srt /srv/media/Movie`。
+- 每部影片和全程分别计时，含等待确认。汇总中成功封装包含保留的 .New.mkv。合计移除原文件数等于实际覆盖的原片数加实际删除的字幕数，不含目录改名、临时文件、拒绝或失败的操作。
+- 保持逐文件 (y/N) 确认，直接回车默认保留。目录自动改名规则不变。
 
 ## v1.3.2 · 年份目录独立改名
 
@@ -21,12 +26,12 @@ Linux 命令行工具 `srt` 使用 MKVToolNix 将同名多语言 SRT 和简体 A
 
 ## Linux AMD64 下载安装
 
-在空目录中运行以下命令。
+在空目录下载并校验 [v1.3.3 安装包](https://github.com/msycn/mkv-srt/releases/tag/v1.3.3)。
 
 ```bash
 sudo apt install -y mkvtoolnix libc-bin wget &&
-url=https://github.com/msycn/mkv-srt/releases/download/v1.3.2 &&
-pkg=mkv-srt-v1.3.2-linux-amd64.tar.gz &&
+pkg=mkv-srt-v1.3.3-linux-amd64.tar.gz &&
+url=https://github.com/msycn/mkv-srt/releases/download/v1.3.3 &&
 wget "$url/$pkg" "$url/$pkg.sha256" &&
 sha256sum -c "$pkg.sha256" &&
 tar -xzf "$pkg" &&
