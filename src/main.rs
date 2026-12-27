@@ -17,7 +17,7 @@ use std::{
 
 const HELP: &str = "\
 用法  srt [--dry-run] [目录]
-递归扫描目录，跳过无同名字幕的影片和符号链接。优先 zh-CN。
+递归扫描目录，跳过无同名字幕的影片和符号链接。优先 zh-CN。zh-CN、chs、zho 的 SRT 和 ASS 均识别为官方简体。
 影片目录含 (年份) 时输出到去掉年份括号的同级目录，保留原件。
 无括号时逐项确认替换 MKV 和删除字幕 (y/N)，仅终端输入 y 或 yes 同意。
   --dry-run     只预览文件名匹配，不读取媒体内容，不写入
@@ -116,12 +116,19 @@ fn languages() -> Result<Languages> {
     ensure!(map.contains_key("en"), "无法读取 mkvmerge 语言表");
     Ok(map)
 }
+fn is_ass(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+}
+
 fn subtitle(path: &Path, names: &Languages) -> Option<(PathBuf, Sub)> {
-    if !path.extension()?.eq_ignore_ascii_case("srt") {
-        return None;
-    }
     let base = path.with_extension("");
     let raw = base.extension()?.to_str()?;
+    let raw = match raw.to_ascii_lowercase().as_str() {
+        "zho" | "chs" | "zh-cn" => "zh-CN",
+        _ if is_ass(path) => return None,
+        _ => raw,
+    };
     let mut parts = raw.split('-');
     let mut lang = parts.next()?.to_lowercase();
     let english = names.get(&lang)?;
@@ -456,7 +463,12 @@ fn verify(before: &Media, after: &Media, subs: &[Sub]) -> Result<()> {
         let p = &new.properties;
         ensure!(
             new.kind == "subtitles"
-                && p.codec_id == "S_TEXT/UTF8"
+                && p.codec_id
+                    == if is_ass(&sub.path) {
+                        "S_TEXT/ASS"
+                    } else {
+                        "S_TEXT/UTF8"
+                    }
                 && p.language_ietf == sub.lang
                 && p.track_name == sub.title
                 && p.default_track == (pos == 0)
@@ -473,15 +485,20 @@ fn verify(before: &Media, after: &Media, subs: &[Sub]) -> Result<()> {
     Ok(())
 }
 
-fn check_srt(path: &Path) -> Result<()> {
+fn check_subtitle(path: &Path) -> Result<()> {
     let info = identify(path)?;
     ensure!(info.warnings.is_empty(), "字幕读取警告，保留原件");
     ensure!(
         info.tracks.len() == 1
             && info.tracks[0].kind == "subtitles"
-            && info.tracks[0].codec == "SubRip/SRT"
+            && info.tracks[0].codec
+                == if is_ass(path) {
+                    "SubStationAlpha"
+                } else {
+                    "SubRip/SRT"
+                }
             && info.tracks[0].id == 0,
-        "字幕格式不是 SRT：{}",
+        "字幕格式与扩展名不符：{}",
         path.display()
     );
     // 带 UTF-16/32 BOM 的文件由 mkvmerge 自动识别，其他文件必须是有效的 UTF-8。
@@ -538,7 +555,9 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         return Ok(Outcome::Skipped);
     }
     ensure!(
-        !job.subs.windows(2).any(|pair| pair[0].lang == pair[1].lang),
+        !job.subs
+            .windows(2)
+            .any(|pair| pair[0].lang != "zh-CN" && pair[0].lang == pair[1].lang),
         "同一语言有多个匹配字幕"
     );
     let dest = job.output.parent().context("无输出目录")?;
@@ -573,7 +592,7 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
     }
     if job.replace {
         println!(
-            "  [替换] {} → {}，然后逐项确认是否删除上列 {} 份 SRT",
+            "  [替换] {} → {}，然后逐项确认是否删除上列 {} 份字幕",
             job.output.display(),
             job.video.display(),
             job.subs.len()
@@ -585,7 +604,7 @@ fn process(job: &Job, preview: bool) -> Result<Outcome> {
         return Ok(Outcome::Preview);
     }
     for sub in &job.subs {
-        check_srt(&sub.path)?;
+        check_subtitle(&sub.path)?;
     }
     let source = identify(&job.video)?;
     ensure!(
@@ -686,15 +705,19 @@ fn scan(root: &Path, names: &Languages) -> Result<Vec<Job>> {
                     "存在同名 MKV {}",
                     path.display()
                 );
-            } else if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+            } else if is_ass(&path)
+                || path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
             {
                 subs.push(path);
             }
         }
         for path in subs {
             if let Some(job) = videos.get_mut(&path.with_extension("")) {
+                if is_ass(&path) {
+                    continue;
+                }
                 job.subs.push(Sub {
                     path,
                     lang: "und".into(),
@@ -707,8 +730,20 @@ fn scan(root: &Path, names: &Languages) -> Result<Vec<Job>> {
             }
         }
         for mut job in videos.into_values() {
-            job.subs
-                .sort_by_key(|s| (s.priority(), s.lang.clone(), s.path.clone()));
+            job.subs.sort_by_key(|s| {
+                (
+                    s.priority(),
+                    s.lang.clone(),
+                    !s.path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".zh-cn"),
+                    is_ass(&s.path),
+                    s.path.clone(),
+                )
+            });
             jobs.push(job);
         }
     }
