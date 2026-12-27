@@ -53,9 +53,9 @@ cmp zh.srt pipe/X.en.srt
 python3 "$prompt" "$bin" mixed yes '' y > testlog
 cmp zh.srt mixed/X.zh-CN.srt
 test ! -e mixed/X.en.srt
-python3 "$prompt" "$bin" Movie y yes y yes yes y > log || { cat log;exit 1; }
-cmp orig.mkv "$a.mkv"
-cmp zh.srt "$a.zh-CN.srt"
+python3 "$prompt" "$bin" Movie y yes y yes y yes yes y > log || { cat log;exit 1; }
+test ! -d "$(dirname "$a")"
+test ! -e "$b.zh-CN.srt"
 test -s "$b.mkv"
 test ! -e "$c.New.mkv"
 for lang in en zh-HK zh-TW; do test ! -e "$c.$lang.srt"; done
@@ -112,10 +112,10 @@ grep -F '年份去括号目录 1 个，涉及影片 2 部' plan
 test ! -d years/Film.2001
 "$bin" years > converted
 grep -F '年份去括号目录 1 个，涉及影片 2 部' converted
-grep -F 'GB2312 → UTF-8 已封装 2 份字幕' converted
-digest_years | cmp - expected-years
+grep -F 'GB2312/GB18030 → UTF-8 已封装 2 份字幕' converted
+sed "s/(2001)/2001/" expected-years | sha256sum --quiet -c -
 for fmt in ass srt; do
-    mkvextract "years/Film.2001/Movie-$fmt.mkv" tracks "2:out.$fmt" >/dev/null
+    mkvextract "years/Film.2001/Movie-$fmt.New.mkv" tracks "2:out.$fmt" >/dev/null
     grep -F '中文字幕测试' "out.$fmt"
 done
 mkdir invalid
@@ -125,3 +125,42 @@ if "$bin" invalid > rejected 2>&1; then exit 1; fi
 grep -F 'GB2312 转换失败' rejected
 cmp orig.mkv invalid/X.mkv
 test ! -e invalid/X.New.mkv
+
+mkdir 'Order.(2025)' 'Encoding.(2025)'
+cp orig.mkv 'Order.(2025)/One.mkv'
+cp orig.mkv 'Encoding.(2025)/Two.mkv'
+printf '1\r\n00:00:00,500 --> 00:00:00,900\r\n后\r\n第二行\r\n\r\n2\r\n00:00:00,100 --> 00:00:00,400\r\n前\r\n' > 'Order.(2025)/One.zh-CN.srt'
+cp zh.srt 'Order.(2025)/One.zh-TW.srt'
+printf '1\n00:00:00,050 --> 00:00:00,850\n中文镕𠀀\n\n' | iconv -f UTF-8 -t GB18030 > 'Encoding.(2025)/Two.zh-CN.srt'
+sha256sum *'.(2025)'/* > manifest
+"$bin" 'Order.(2025)'
+"$bin" 'Encoding.(2025)'
+sed "s/(2025)/2025/" manifest | sha256sum --quiet -c -
+mkvextract Order.2025/One.New.mkv tracks 2:ordered.srt 3:tw.srt >/dev/null
+mkvextract Encoding.2025/Two.New.mkv tracks 2:decoded.srt >/dev/null
+grep -F '中文镕𠀀' decoded.srt
+grep -F '中文字幕测试' tw.srt
+python3 - <<'PY'
+s=open("ordered.srt",encoding="utf-8-sig").read()
+assert s.index("00:00:00,100") < s.index("前") < s.index("00:00:00,500") < s.index("后") < s.index("第二行")
+PY
+
+mkdir -p 'library/A.Minecraft.Movie.(2025)' 'library/Bad.(2025)' 'library/Clash.(2001)' library/Clash.2001
+cp orig.mkv 'library/A.Minecraft.Movie.(2025)/Film.mkv'
+echo poster > 'library/A.Minecraft.Movie.(2025)/poster.png'
+cp orig.mkv 'library/Bad.(2025)/X.mkv'
+echo invalid > 'library/Bad.(2025)/X.en.srt'
+cp orig.mkv 'library/Clash.(2001)/Y.mkv'
+"$bin" --dry-run library > planned
+test ! -d library/A.Minecraft.Movie.2025
+if "$bin" library > result 2>&1; then exit 1; fi
+grep -F '年份去括号目录 2 个，涉及影片 2 部' result
+grep -F '目标冲突 1  改名失败 0  无匹配字幕 2' result
+cmp orig.mkv library/A.Minecraft.Movie.2025/Film.mkv
+test ! -d 'library/A.Minecraft.Movie.(2025)'
+grep poster library/A.Minecraft.Movie.2025/poster.png
+cmp orig.mkv library/Bad.2025/X.mkv
+grep invalid library/Bad.2025/X.en.srt
+cmp orig.mkv 'library/Clash.(2001)/Y.mkv'
+test ! -e library/Clash.2001/Y.mkv
+echo PASS
